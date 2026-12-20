@@ -73,3 +73,7 @@ jai example/build.jai - -all
 ```
 
 Outputs are written under `example/build/<os>_<cpu>/`.
+
+## License
+
+MIT (see [LICENSE](LICENSE)). Bundled `libarchive` binaries in `lib/` are licensed under the 2-clause BSD license (see [lib/LICENSE.libarchive](lib/LICENSE.libarchive)).
