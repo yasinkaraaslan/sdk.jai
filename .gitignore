@@ -1,0 +1,7 @@
+.build/
+example/.build/
+example/build/
+*.pdb
+*.ilk
+*.obj
+*.o
