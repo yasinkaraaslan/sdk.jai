@@ -53,10 +53,12 @@ build :: () {
         target_os := ifx args.target != .NONE args.target else OS;
         target_cpu := args.cpu;
         if target_cpu == .UNINITIALIZED {
-            if target_os == {
-            case .MACOS;   target_cpu = .ARM64;
-            case .ANDROID; target_cpu = .ARM64;
-            case;          target_cpu = .X64;
+            if target_os == OS {
+                target_cpu = CPU;
+            } else if target_os == .MACOS || target_os == .ANDROID {
+                target_cpu = .ARM64;
+            } else {
+                target_cpu = .X64;
             }
         }
         array_add(*targets, .{target_os, target_cpu});
@@ -241,9 +243,26 @@ run_windows_link :: (mp: *Message_Phase, options: Build_Options) {
             tprint("/libpath:%/sdk/lib/um/x86_64", windows_sdk_path),
             tprint("/libpath:%/sdk/lib/ucrt/x86_64", windows_sdk_path),
         );
+    } else {
+        #if OS == .WINDOWS {
+            vs_library_path := find_visual_studio_in_a_ridiculous_garbage_way();
+            kit_root, kit_version := find_windows_kit_root();
+            if !vs_library_path || !kit_root {
+                compiler_report("Windows SDK not found. Install Visual Studio / Windows SDK, set WINDOWS_SDK_PATH, or run 'jai sdk.jai - -windows'.");
+            }
+            array_add(*arguments,
+                tprint("/libpath:%", vs_library_path),
+                tprint("/libpath:%/um/x64", kit_root),
+            );
+            if kit_version >= 10 {
+                array_add(*arguments, tprint("/libpath:%/ucrt/x64", kit_root));
+            }
+        }
     }
 
     for mp.user_libraries array_add(*arguments, it);
+    // sdk.jai extracts Windows SDK .lib files as lowercase; lowercase system
+    // library names so lld-link finds them on case-sensitive filesystems (Linux).
     for mp.system_libraries array_add(*arguments, to_lower_copy(it,, temp));
 
     if options.text_output_flags & .OUTPUT_LINK_LINE {
@@ -394,6 +413,9 @@ run_macos_link :: (mp: *Message_Phase, options: Build_Options) {
             if !file_exists(sdk_path) {
                 sdk_path = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
             }
+            if !file_exists(sdk_path) {
+                sdk_path = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
+            }
         }
     }
 
@@ -520,3 +542,6 @@ run_android_link :: (mp: *Message_Phase, options: Build_Options) {
 #import "Process";
 #import "String";
 #import "System";
+#if OS == .WINDOWS {
+    #import "Windows_Resources";
+}
