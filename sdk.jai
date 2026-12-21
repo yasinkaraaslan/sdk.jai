@@ -274,6 +274,31 @@ default_sdk_directory :: (subdirectory: string) -> string {
     }
 }
 
+default_cache_directory :: () -> string {
+    #if OS == .WINDOWS {
+        base := get_environment_variable("LOCALAPPDATA");
+        if !base base = tprint("%/AppData/Local", get_home_directory());
+        result := sprint("%/jai-sdk/cache", base);
+        path_overwrite_separators(result, "/");
+        return result;
+    } else #if OS == .MACOS {
+        return sprint("%/Library/Caches/jai-sdk", get_home_directory());
+    } else {
+        base := get_environment_variable("XDG_CACHE_HOME");
+        if !base base = tprint("%/.cache", get_home_directory());
+        return sprint("%/jai-sdk", base);
+    }
+}
+
+fnv1a_64 :: (data: string) -> u64 {
+    hash: u64 = 0xcbf29ce484222325;
+    for i: 0..data.count-1 {
+        hash ^= cast(u64) data[i];
+        hash *= 0x100000001b3;
+    }
+    return hash;
+}
+
 strip_trailing_separators :: (path: string) -> string {
     result := path;
     while result.count > 1 && (result[result.count - 1] == #char "/" || result[result.count - 1] == #char "\\") {
@@ -296,9 +321,17 @@ create_temp_directory :: (tag: string) -> string {
     return directory;
 }
 
-ensure_parent_directory :: (path: string) {
+ensure_parent_directory :: (path: string, last_created_directory: *string = null) {
     parent := path_strip_filename(path);
-    if parent make_directory_if_it_does_not_exist(parent, recursive = true);
+    if !parent return;
+    if last_created_directory {
+        if last_created_directory.* == parent return;
+        make_directory_if_it_does_not_exist(parent, recursive = true);
+        free(last_created_directory.*);
+        last_created_directory.* = copy_string(parent);
+    } else {
+        make_directory_if_it_does_not_exist(parent, recursive = true);
+    }
 }
 
 // Create a sibling staging directory in destination's parent so commit_staging_directory
@@ -402,8 +435,8 @@ set_posix_permissions :: (path: string, mode: u32) {
     resolve_deferred_symlinks :: (links: [..] Deferred_Symlink) {}
 }
 
-write_symlink :: (target: string, link_path: string, deferred: *[..] Deferred_Symlink) {
-    ensure_parent_directory(link_path);
+write_symlink :: (target: string, link_path: string, deferred: *[..] Deferred_Symlink, last_created_directory: *string = null) {
+    ensure_parent_directory(link_path, last_created_directory);
     #if OS != .WINDOWS {
         create_posix_symlink(target, link_path);
     } else {
@@ -416,13 +449,16 @@ write_symlink :: (target: string, link_path: string, deferred: *[..] Deferred_Sy
 // ============================================================================
 
 HTTP_PARTIAL_CONTENT           :: 206;
+HTTP_NOT_MODIFIED              :: 304;
 HTTP_CONNECT_TIMEOUT_SECONDS   :: 30;
 HTTP_LOW_SPEED_LIMIT_BYTES     :: 1024;
 HTTP_LOW_SPEED_TIMEOUT_SECONDS :: 60;
+HTTP_MAX_CONCURRENT            :: 6;
 PROGRESS_BAR_WIDTH             :: 30;
 USER_AGENT                     :: "jai-sdk-installer/1";
 
 http_client_initialized := false;
+http_shared_curl: *CURL = null;
 
 init_http_client :: () {
     if http_client_initialized return;
@@ -432,11 +468,16 @@ init_http_client :: () {
         curl_global_sslset(.SCHANNEL, null, null);
     }
     curl_global_init(CURL_GLOBAL_DEFAULT);
+    http_shared_curl = curl_easy_init();
     http_client_initialized = true;
 }
 
 shutdown_http_client :: () {
     if !http_client_initialized return;
+    if http_shared_curl {
+        curl_easy_cleanup(http_shared_curl);
+        http_shared_curl = null;
+    }
     curl_global_cleanup();
     http_client_initialized = false;
 }
@@ -495,19 +536,34 @@ curl_set_common_options :: (curl: *CURL, url: string) {
     curl_easy_setopt(curl, .LOW_SPEED_TIME, HTTP_LOW_SPEED_TIMEOUT_SECONDS);
 }
 
-http_get :: (url: string, state: *Download_State, show_progress: bool, existing_curl: *CURL = null, range := "") -> bool {
+acquire_curl_handle :: (existing_curl: *CURL = null) -> (curl: *CURL, owns_handle: bool) {
     init_http_client();
-    curl := existing_curl;
-    if !curl {
-        curl = curl_easy_init();
-        if !curl {
-            log_error("Failed to initialize libcurl.");
-            return false;
-        }
-    }
-    defer if !existing_curl curl_easy_cleanup(curl);
+    if existing_curl return existing_curl, false;
+    if http_shared_curl return http_shared_curl, false;
+    curl := curl_easy_init();
+    if !curl log_error("Failed to initialize libcurl.");
+    return curl, curl != null;
+}
+
+http_get :: (
+    url:             string,
+    state:           *Download_State,
+    show_progress:   bool,
+    existing_curl:   *CURL       = null,
+    range            := "",
+    headers:         *curl_slist = null,
+    response_etag:   *string     = null,
+    status_code_out: *s64        = null
+) -> bool {
+    curl, owns_curl := acquire_curl_handle(existing_curl);
+    if !curl return false;
+    defer if owns_curl curl_easy_cleanup(curl);
 
     curl_set_common_options(curl, url);
+    curl_easy_setopt(curl, .NOBODY, 0);
+    curl_easy_setopt(curl, .HTTPHEADER, headers);
+    curl_easy_setopt(curl, .HEADERFUNCTION, ifx response_etag then etag_header_callback else null);
+    curl_easy_setopt(curl, .HEADERDATA, response_etag);
     curl_easy_setopt(curl, .WRITEFUNCTION, download_write_callback);
     curl_easy_setopt(curl, .WRITEDATA, state);
     if range {
@@ -527,16 +583,19 @@ http_get :: (url: string, state: *Download_State, show_progress: bool, existing_
     }
 
     code := curl_easy_perform(curl);
+    curl_easy_setopt(curl, .HTTPHEADER, null);
+    curl_easy_setopt(curl, .HEADERFUNCTION, null);
+    curl_easy_setopt(curl, .HEADERDATA, null);
     if show_progress && state.last_percent >= 0 print("\n");
     if code != .OK {
         if !range log_error("Download failed (%): %", to_string(curl_easy_strerror(code)), url);
         return false;
     }
-    if range {
-        http_status_code: s64;
-        curl_easy_getinfo(curl, .RESPONSE_CODE, *http_status_code);
-        if http_status_code != HTTP_PARTIAL_CONTENT return false;
-    }
+
+    http_status_code: s64;
+    curl_easy_getinfo(curl, .RESPONSE_CODE, *http_status_code);
+    if status_code_out status_code_out.* = http_status_code;
+    if range && http_status_code != HTTP_PARTIAL_CONTENT return false;
     return true;
 }
 
@@ -562,13 +621,272 @@ download_memory :: (url: string, show_progress := false, existing_curl: *CURL = 
     return true, builder_to_string(*builder);
 }
 
-fetch_remote_size :: (url: string) -> s64 {
+etag_header_callback :: (buffer: *u8, count: u64, size: u64, user_data: *void) -> u64 #c_call {
+    total_size := count * size;
+    etag_out := cast(*string) user_data;
+    line := string.{cast(s64) total_size, buffer};
+    push_context {
+        if line.count > 5 && equal_nocase(slice(line, 0, 5), "etag:") {
+            value := trim(advance(line, 5));
+            if value {
+                free(etag_out.*);
+                etag_out.* = copy_string(value);
+            }
+        }
+    }
+    return total_size;
+}
+
+prune_cache_prefix :: (cache_dir: string, prefix: string, keep_filename: string) {
+    Prune_Data :: struct {
+        prefix:        string;
+        keep_filename: string;
+    }
+    visit_proc :: (info: *File_Visit_Info, data: *Prune_Data) {
+        if begins_with(info.short_name, data.prefix) && info.short_name != data.keep_filename {
+            file_delete(info.full_name);
+        }
+    }
+    data := Prune_Data.{prefix, keep_filename};
+    visit_files(cache_dir, false, *data, visit_proc);
+}
+
+// Downloads a remote manifest into memory using the OS cache directory.
+// When immutable=true (content-addressed URL), a cache hit avoids any network request.
+// Otherwise sends If-None-Match using a stored ETag and reuses the cached file on HTTP 304.
+download_memory_cached :: (url: string, cache_filename: string, show_progress := false, immutable := false, prune_prefix := "") -> bool, string {
+    cache_dir := default_cache_directory();
+    defer free(cache_dir);
+    cache_path := tprint("%/%", cache_dir, cache_filename);
+    etag_path  := tprint("%.etag", cache_path);
+
+    if immutable && file_exists(cache_path) {
+        cached, read_ok := read_entire_file(cache_path, log_errors = false);
+        if read_ok && cached.count > 0 return true, cached;
+        free(cached);
+    }
+
+    stored_etag: string;
+    defer free(stored_etag);
+    headers: *curl_slist = null;
+    defer if headers curl_slist_free_all(headers);
+
+    if !immutable && file_exists(cache_path) && file_exists(etag_path) {
+        raw_etag, etag_ok := read_entire_file(etag_path, log_errors = false);
+        if etag_ok {
+            stored_etag = raw_etag;
+            trimmed := trim(stored_etag);
+            if trimmed headers = curl_slist_append(headers, temp_c_string(tprint("If-None-Match: %", trimmed)));
+        }
+    }
+
+    response_etag: string;
+    defer free(response_etag);
+
+    builder: String_Builder;
+    state := Download_State.{builder = *builder};
+    http_status_code: s64 = 0;
+    if !http_get(url, *state, show_progress, headers = headers,
+                 response_etag = ifx !immutable then *response_etag else null,
+                 status_code_out = *http_status_code) {
+        reset(*builder);
+        return false, "";
+    }
+
+    if http_status_code == HTTP_NOT_MODIFIED {
+        reset(*builder);
+        cached, read_ok := read_entire_file(cache_path, log_errors = false);
+        if read_ok && cached.count > 0 return true, cached;
+        free(cached);
+        ok, fresh := download_memory(url, show_progress);
+        return ok, fresh;
+    }
+
+    data := builder_to_string(*builder);
+    if data.count > 0 && make_directory_if_it_does_not_exist(cache_dir, recursive = true) {
+        if prune_prefix prune_cache_prefix(cache_dir, prune_prefix, cache_filename);
+        write_entire_file(cache_path, data);
+        if !immutable && response_etag write_entire_file(etag_path, response_etag);
+    }
+    return true, data;
+}
+
+Parallel_Request :: struct {
+    url:           string;
+    range:         string;
+    expected_size: s64;
+    response:      string; // Populated when http_get_parallel is called without on_complete.
+}
+
+Parallel_Progress :: struct {
+    done_bytes:   s64;
+    total_bytes:  s64;
+    last_percent: s64 = -1;
+    show:         bool;
+}
+
+Parallel_Slot :: struct {
+    curl:          *CURL;
+    request_index: s64 = -1;
+    builder:       String_Builder;
+    progress:      *Parallel_Progress;
+}
+
+parallel_write_callback :: (contents: *u8, count: u64, size: u64, user_data: *void) -> u64 #c_call {
+    total_size := count * size;
+    slot := cast(*Parallel_Slot) user_data;
+    push_context {
+        append(*slot.builder, contents, cast(s64) total_size);
+        progress := slot.progress;
+        progress.done_bytes += cast(s64) total_size;
+        if progress.show && progress.total_bytes > 0 {
+            print_progress_bar(min(progress.done_bytes, progress.total_bytes), progress.total_bytes, *progress.last_percent);
+        }
+    }
+    return total_size;
+}
+
+// Downloads multiple URLs/ranges concurrently on a single thread via curl_multi.
+// When on_complete is non-null, invokes it as each transfer finishes and frees the
+// buffer immediately; otherwise stores each response in requests[index].response.
+http_get_parallel :: (
+    requests:      [] Parallel_Request,
+    on_complete:   (index: s64, data: string, user_data: *void) -> bool = null,
+    user_data:     *void = null,
+    show_progress  := true
+) -> bool {
+    if requests.count == 0 return true;
     init_http_client();
-    curl := curl_easy_init();
+
+    multi := curl_multi_init();
+    if !multi {
+        log_error("Failed to initialize libcurl multi handle.");
+        return false;
+    }
+    defer curl_multi_cleanup(multi);
+
+    progress := Parallel_Progress.{show = show_progress};
+    for requests progress.total_bytes += it.expected_size;
+    defer if progress.show && progress.last_percent >= 0 print("\n");
+    if progress.show && progress.total_bytes > 0 print_progress_bar(0, progress.total_bytes, *progress.last_percent);
+
+    slot_count := min(HTTP_MAX_CONCURRENT, requests.count);
+    slots: [HTTP_MAX_CONCURRENT] Parallel_Slot;
+    defer for i: 0..slot_count-1 {
+        if slots[i].curl {
+            if slots[i].request_index >= 0 curl_multi_remove_handle(multi, slots[i].curl);
+            curl_easy_cleanup(slots[i].curl);
+        }
+        reset(*slots[i].builder);
+    }
+
+    for i: 0..slot_count-1 {
+        slots[i].curl = curl_easy_init();
+        if !slots[i].curl {
+            log_error("Failed to allocate libcurl handle for parallel download.");
+            return false;
+        }
+        slots[i].progress = *progress;
+    }
+
+    next_index: s64 = 0;
+    start_slot :: (multi: *CURLM, slot: *Parallel_Slot, requests: [] Parallel_Request, next_index: *s64) {
+        idx := next_index.*;
+        next_index.* += 1;
+        req := requests[idx];
+
+        slot.request_index = idx;
+        reset(*slot.builder);
+        curl_set_common_options(slot.curl, req.url);
+        curl_easy_setopt(slot.curl, .NOBODY, 0);
+        curl_easy_setopt(slot.curl, .NOPROGRESS, 1);
+        curl_easy_setopt(slot.curl, .WRITEFUNCTION, parallel_write_callback);
+        curl_easy_setopt(slot.curl, .WRITEDATA, slot);
+        if req.range {
+            curl_easy_setopt(slot.curl, .RANGE, temp_c_string(req.range));
+            curl_easy_setopt(slot.curl, .ACCEPT_ENCODING, null);
+        } else {
+            curl_easy_setopt(slot.curl, .RANGE, null);
+            curl_easy_setopt(slot.curl, .ACCEPT_ENCODING, temp_c_string(""));
+        }
+        curl_multi_add_handle(multi, slot.curl);
+    }
+
+    for i: 0..slot_count-1 start_slot(multi, *slots[i], requests, *next_index);
+
+    completed: s64 = 0;
+    while completed < requests.count {
+        still_running: s32 = 0;
+        mcode := curl_multi_perform(multi, *still_running);
+        if mcode != .OK && mcode != .CALL_MULTI_PERFORM {
+            log_error("Parallel download error (curl_multi_perform: %).", mcode);
+            return false;
+        }
+
+        msgs_left: s32 = 0;
+        while true {
+            msg := curl_multi_info_read(multi, *msgs_left);
+            if !msg break;
+            if msg.msg != .DONE continue;
+
+            slot: *Parallel_Slot = null;
+            for i: 0..slot_count-1 if slots[i].curl == msg.easy_handle {
+                slot = *slots[i];
+                break;
+            }
+            if !slot continue;
+
+            req_index := slot.request_index;
+            req := *requests[req_index];
+            result_code := msg.data.result;
+            http_status_code: s64;
+            curl_easy_getinfo(slot.curl, .RESPONSE_CODE, *http_status_code);
+
+            curl_multi_remove_handle(multi, slot.curl);
+            slot.request_index = -1;
+
+            if result_code != .OK {
+                if progress.show && progress.last_percent >= 0 { print("\n"); progress.last_percent = -1; }
+                if !req.range log_error("Download failed (%): %", to_string(curl_easy_strerror(result_code)), req.url);
+                return false;
+            }
+            if req.range && http_status_code != HTTP_PARTIAL_CONTENT return false;
+
+            data := builder_to_string(*slot.builder);
+            if on_complete {
+                ok := on_complete(req_index, data, user_data);
+                free(data);
+                if !ok return false;
+            } else {
+                req.response = data;
+            }
+
+            completed += 1;
+            if next_index < requests.count {
+                start_slot(multi, slot, requests, *next_index);
+                still_running += 1;
+            }
+        }
+
+        if completed < requests.count && still_running > 0 {
+            curl_multi_poll(multi, null, 0, 1000, null);
+        }
+    }
+
+    return true;
+}
+
+fetch_remote_size :: (url: string) -> s64 {
+    curl, owns_curl := acquire_curl_handle();
     if !curl return 0;
-    defer curl_easy_cleanup(curl);
+    defer if owns_curl curl_easy_cleanup(curl);
 
     curl_set_common_options(curl, url);
+    curl_easy_setopt(curl, .RANGE, null);
+    curl_easy_setopt(curl, .HTTPHEADER, null);
+    curl_easy_setopt(curl, .HEADERFUNCTION, null);
+    curl_easy_setopt(curl, .HEADERDATA, null);
+    curl_easy_setopt(curl, .NOPROGRESS, 1);
     curl_easy_setopt(curl, .NOBODY, 1);
     if curl_easy_perform(curl) != .OK return 0;
 
@@ -677,8 +995,8 @@ archive_read_entry_to_memory :: (archive: *Archive, label: string) -> bool, stri
     return true, builder_to_string(*builder);
 }
 
-archive_write_entry_to_file :: (archive: *Archive, destination: string, entry_name: string, archive_label: string) -> bool {
-    ensure_parent_directory(destination);
+archive_write_entry_to_file :: (archive: *Archive, destination: string, entry_name: string, archive_label: string, last_created_directory: *string = null) -> bool {
+    ensure_parent_directory(destination, last_created_directory);
     output_file, open_ok := file_open(destination, for_writing = true);
     if !open_ok {
         log_error("Failed to create '%'.", destination);
@@ -740,6 +1058,8 @@ extract_archive :: (source: string, output_directory: string, from_memory := fal
     make_directory_if_it_does_not_exist(output_directory, recursive = true);
     deferred_symlinks: [..] Deferred_Symlink;
     defer resolve_deferred_symlinks(deferred_symlinks);
+    last_created_directory: string;
+    defer free(last_created_directory);
 
     sdk_prefix: string;
     defer free(sdk_prefix);
@@ -783,10 +1103,10 @@ extract_archive :: (source: string, output_directory: string, from_memory := fal
         } else if file_type == AE_IFLNK {
             target := to_string(archive_entry_symlink(entry));
             if !target continue;
-            write_symlink(target, destination, *deferred_symlinks);
+            write_symlink(target, destination, *deferred_symlinks, *last_created_directory);
             extracted_files += 1;
         } else {
-            if !archive_write_entry_to_file(archive, destination, normalized, archive_label) return false;
+            if !archive_write_entry_to_file(archive, destination, normalized, archive_label, *last_created_directory) return false;
             set_posix_permissions(destination, archive_entry_perm(entry));
             extracted_files += 1;
         }
@@ -799,18 +1119,392 @@ extract_archive :: (source: string, output_directory: string, from_memory := fal
     return true;
 }
 
-decompress_raw_memory :: (compressed: string) -> bool, string {
-    archive := archive_open_reader(compressed, from_memory = true, "compressed stream", raw_format = true);
-    if !archive return false, "";
-    defer archive_read_free(archive);
+// ============================================================================
+// Remote partial ZIP planner & parallel extractor (HTTP Range requests)
+// ============================================================================
 
-    entry: *Archive_Entry;
-    if archive_read_next_header(archive, *entry) < ARCHIVE_WARN {
-        log_error("Failed reading compressed stream header: %", to_string(archive_error_string(archive)));
-        return false, "";
+// ZIP End of Central Directory (EOCD), Central Directory, and Local File Header constants.
+ZIP_EOCD_SIGNATURE                             :: 0x06054b50;
+ZIP64_LOCATOR_SIGNATURE                        :: 0x07064b50;
+ZIP64_EOCD_SIGNATURE                           :: 0x06064b50;
+ZIP_CENTRAL_DIRECTORY_HEADER_SIGNATURE         :: 0x02014b50;
+ZIP_LOCAL_HEADER_SIGNATURE                     :: 0x04034b50;
+
+ZIP_EOCD_MIN_SIZE                              :: 22;
+ZIP_MAX_COMMENT_SIZE                           :: 65535;
+ZIP_MAX_TAIL_SIZE                              :: ZIP_EOCD_MIN_SIZE + ZIP_MAX_COMMENT_SIZE;
+ZIP_EOCD_OFFSET_CENTRAL_DIRECTORY_SIZE         :: 12;
+ZIP_EOCD_OFFSET_CENTRAL_DIRECTORY_OFFSET       :: 16;
+
+ZIP64_LOCATOR_SIZE                             :: 20;
+ZIP64_LOCATOR_OFFSET_EOCD                      :: 8;
+ZIP64_EOCD_MIN_SIZE                            :: 56;
+ZIP64_EOCD_OFFSET_CENTRAL_DIRECTORY_SIZE       :: 40;
+ZIP64_EOCD_OFFSET_CENTRAL_DIRECTORY_OFFSET     :: 48;
+ZIP64_EXTRA_TAG                                :: 0x0001;
+ZIP64_SENTINEL_U32                             :: 0xFFFFFFFF;
+ZIP_EXTRA_FIELD_HEADER_SIZE                    :: 4;
+
+ZIP_CENTRAL_DIRECTORY_HEADER_SIZE              :: 46;
+ZIP_CENTRAL_DIRECTORY_OFFSET_METHOD            :: 10;
+ZIP_CENTRAL_DIRECTORY_OFFSET_COMPRESSED_SIZE   :: 20;
+ZIP_CENTRAL_DIRECTORY_OFFSET_UNCOMPRESSED_SIZE :: 24;
+ZIP_CENTRAL_DIRECTORY_OFFSET_NAME_LENGTH       :: 28;
+ZIP_CENTRAL_DIRECTORY_OFFSET_EXTRA_LENGTH      :: 30;
+ZIP_CENTRAL_DIRECTORY_OFFSET_COMMENT_LENGTH    :: 32;
+ZIP_CENTRAL_DIRECTORY_OFFSET_EXTERNAL_ATTRIBUTES :: 38;
+ZIP_CENTRAL_DIRECTORY_OFFSET_LOCAL_OFFSET      :: 42;
+
+ZIP_LOCAL_HEADER_SIZE                          :: 30;
+ZIP_LOCAL_OFFSET_NAME_LENGTH                   :: 26;
+ZIP_LOCAL_OFFSET_EXTRA_LENGTH                  :: 28;
+ZIP_LOCAL_EXTRA_SLACK                          :: 512;
+
+ZIP_METHOD_STORED                              :: 0;
+ZIP_METHOD_DEFLATE                             :: 8;
+ZIP_UNIX_MODE_SHIFT                            :: 16;
+ZIP_UNIX_MODE_MASK                             :: 0xFFFF;
+
+ZIP_RANGE_MAX_GAP                              :: 64 * 1024;
+ZIP_RANGE_MAX_BATCH                            :: 8 * 1024 * 1024;
+
+Remote_Zip_Entry :: struct {
+    output_path:         string; // Borrows directly from Remote_Zip_Plan.central_directory
+    compression_method:  u16;
+    compressed_size:     s64;
+    uncompressed_size:   s64;
+    local_header_offset: s64;
+    end_offset:          s64;
+    unix_mode:           u32;
+}
+
+Range_Batch :: struct {
+    first_entry: s64;
+    last_entry:  s64;
+    byte_start:  s64;
+    byte_end:    s64; // inclusive
+}
+
+Remote_Zip_Plan :: struct {
+    file_size:            s64;
+    total_download_bytes: s64;
+    central_directory:    string;
+    selected:             [..] Remote_Zip_Entry;
+    batches:              [..] Range_Batch;
+}
+
+free_remote_zip_plan :: (plan: *Remote_Zip_Plan) {
+    array_free(plan.batches);
+    array_free(plan.selected);
+    free(plan.central_directory);
+    plan.* = .{};
+}
+
+// Inspects a remote ZIP's Central Directory via HTTP Range requests and selects
+// only entries accepted by should_extract, coalescing nearby offsets into batches.
+plan_remote_zip_partial :: (
+    url:            string,
+    known_size:     s64,
+    label:          string,
+    unwrap_root:    bool,
+    should_extract: (path: string) -> (keep: bool, output_path: string),
+    quiet           := false
+) -> (bool, Remote_Zip_Plan) {
+    plan: Remote_Zip_Plan;
+
+    init_http_client();
+    file_size := ifx known_size > 0 known_size else fetch_remote_size(url);
+    if file_size < ZIP_EOCD_MIN_SIZE return false, plan;
+    plan.file_size = file_size;
+
+    fetch_range :: (start: s64, end: s64) -> bool, string #expand {
+        ok, data := download_memory(`url, range = tprint("%-%", start, end));
+        return ok, data;
     }
-    ok, decompressed := archive_read_entry_to_memory(archive, "compressed stream");
-    return ok, decompressed;
+
+    // 1. Fetch ZIP tail to locate End of Central Directory.
+    // If a manifest-supplied known_size disagrees with the server's actual Content-Length
+    // (causing HTTP 416), fall back to a HEAD request to obtain the exact size.
+    tail_length := min(file_size, ZIP_MAX_TAIL_SIZE);
+    tail_ok, tail := fetch_range(file_size - tail_length, file_size - 1);
+    if !tail_ok && known_size > 0 {
+        actual_size := fetch_remote_size(url);
+        if actual_size >= ZIP_EOCD_MIN_SIZE && actual_size != file_size {
+            file_size = actual_size;
+            plan.file_size = file_size;
+            tail_length = min(file_size, ZIP_MAX_TAIL_SIZE);
+            tail_ok, tail = fetch_range(file_size - tail_length, file_size - 1);
+        }
+    }
+    if !tail_ok return false, plan;
+    defer free(tail);
+
+    eocd_position: s64 = -1;
+    for < i: 0..tail.count-ZIP_EOCD_MIN_SIZE {
+        if read_little_endian(u32, tail, i) == ZIP_EOCD_SIGNATURE {
+            eocd_position = i;
+            break;
+        }
+    }
+    if eocd_position < 0 return false, plan;
+
+    central_directory_size   := cast(s64) read_little_endian(u32, tail, eocd_position + ZIP_EOCD_OFFSET_CENTRAL_DIRECTORY_SIZE);
+    central_directory_offset := cast(s64) read_little_endian(u32, tail, eocd_position + ZIP_EOCD_OFFSET_CENTRAL_DIRECTORY_OFFSET);
+
+    // Handle ZIP64 EOCD if either 32-bit field is saturated.
+    if central_directory_size == ZIP64_SENTINEL_U32 || central_directory_offset == ZIP64_SENTINEL_U32 {
+        locator_position := eocd_position - ZIP64_LOCATOR_SIZE;
+        if locator_position < 0 || read_little_endian(u32, tail, locator_position) != ZIP64_LOCATOR_SIGNATURE return false, plan;
+
+        zip64_eocd_offset := cast(s64) read_little_endian(u64, tail, locator_position + ZIP64_LOCATOR_OFFSET_EOCD);
+        zip64_ok, zip64_eocd := fetch_range(zip64_eocd_offset, zip64_eocd_offset + ZIP64_EOCD_MIN_SIZE - 1);
+        defer free(zip64_eocd);
+        if !zip64_ok || zip64_eocd.count < ZIP64_EOCD_MIN_SIZE || read_little_endian(u32, zip64_eocd, 0) != ZIP64_EOCD_SIGNATURE return false, plan;
+
+        central_directory_size   = cast(s64) read_little_endian(u64, zip64_eocd, ZIP64_EOCD_OFFSET_CENTRAL_DIRECTORY_SIZE);
+        central_directory_offset = cast(s64) read_little_endian(u64, zip64_eocd, ZIP64_EOCD_OFFSET_CENTRAL_DIRECTORY_OFFSET);
+    }
+    if central_directory_offset < 0 || central_directory_size <= 0 || central_directory_offset + central_directory_size > file_size return false, plan;
+
+    // 2. Fetch and filter Central Directory entries (paths borrow directly from plan.central_directory).
+    if !quiet print("Inspecting % archive index (%)...\n", label, format_megabytes(central_directory_size));
+    directory_ok, central_directory := fetch_range(central_directory_offset, central_directory_offset + central_directory_size - 1);
+    if !directory_ok return false, plan;
+    plan.central_directory = central_directory;
+
+    position: s64 = 0;
+    while position + ZIP_CENTRAL_DIRECTORY_HEADER_SIZE <= central_directory.count {
+        if read_little_endian(u32, central_directory, position) != ZIP_CENTRAL_DIRECTORY_HEADER_SIGNATURE break;
+        compression_method  := read_little_endian(u16, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_METHOD);
+        compressed_size     := cast(s64) read_little_endian(u32, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_COMPRESSED_SIZE);
+        uncompressed_size   := cast(s64) read_little_endian(u32, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_UNCOMPRESSED_SIZE);
+        name_length         := cast(s64) read_little_endian(u16, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_NAME_LENGTH);
+        extra_length        := cast(s64) read_little_endian(u16, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_EXTRA_LENGTH);
+        comment_length      := cast(s64) read_little_endian(u16, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_COMMENT_LENGTH);
+        external_attributes := read_little_endian(u32, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_EXTERNAL_ATTRIBUTES);
+        local_header_offset := cast(s64) read_little_endian(u32, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_LOCAL_OFFSET);
+
+        entry_total_size := ZIP_CENTRAL_DIRECTORY_HEADER_SIZE + name_length + extra_length + comment_length;
+        if position + entry_total_size > central_directory.count break;
+        raw_name := slice(central_directory, position + ZIP_CENTRAL_DIRECTORY_HEADER_SIZE, name_length);
+        extra    := slice(central_directory, position + ZIP_CENTRAL_DIRECTORY_HEADER_SIZE + name_length, extra_length);
+        position += entry_total_size;
+
+        // Normalize backslashes in place inside the owned central directory buffer.
+        path_overwrite_separators(raw_name, "/");
+
+        // Parse ZIP64 extra field when any 32-bit field is saturated.
+        if uncompressed_size == ZIP64_SENTINEL_U32 || compressed_size == ZIP64_SENTINEL_U32 || local_header_offset == ZIP64_SENTINEL_U32 {
+            extra_position: s64 = 0;
+            while extra_position + ZIP_EXTRA_FIELD_HEADER_SIZE <= extra.count {
+                tag                := read_little_endian(u16, extra, extra_position);
+                extra_field_length := cast(s64) read_little_endian(u16, extra, extra_position + size_of(u16));
+                extra_position += ZIP_EXTRA_FIELD_HEADER_SIZE;
+                if extra_position + extra_field_length > extra.count break;
+                if tag == ZIP64_EXTRA_TAG {
+                    zip64_position := extra_position;
+                    zip64_end      := extra_position + extra_field_length;
+                    if uncompressed_size == ZIP64_SENTINEL_U32 && zip64_position + size_of(u64) <= zip64_end {
+                        uncompressed_size = cast(s64) read_little_endian(u64, extra, zip64_position);
+                        zip64_position += size_of(u64);
+                    }
+                    if compressed_size == ZIP64_SENTINEL_U32 && zip64_position + size_of(u64) <= zip64_end {
+                        compressed_size = cast(s64) read_little_endian(u64, extra, zip64_position);
+                        zip64_position += size_of(u64);
+                    }
+                    if local_header_offset == ZIP64_SENTINEL_U32 && zip64_position + size_of(u64) <= zip64_end {
+                        local_header_offset = cast(s64) read_little_endian(u64, extra, zip64_position);
+                        zip64_position += size_of(u64);
+                    }
+                    break;
+                }
+                extra_position += extra_field_length;
+            }
+        }
+
+        relative_path := raw_name;
+        if unwrap_root {
+            has_slash, _, stripped := split_from_left(raw_name, #char "/");
+            if !has_slash continue;
+            relative_path = stripped;
+        }
+        while begins_with(relative_path, "/") relative_path = advance(relative_path, 1);
+        if !relative_path || ends_with(relative_path, "/") || contains(relative_path, "..") continue;
+        if compression_method != ZIP_METHOD_STORED && compression_method != ZIP_METHOD_DEFLATE continue;
+
+        keep, output_path := should_extract(relative_path);
+        if !keep || !output_path continue;
+
+        end_offset := min(file_size - 1, local_header_offset + ZIP_LOCAL_HEADER_SIZE + name_length + extra_length + compressed_size + ZIP_LOCAL_EXTRA_SLACK);
+        unix_mode  := (external_attributes >> ZIP_UNIX_MODE_SHIFT) & ZIP_UNIX_MODE_MASK;
+        array_add(*plan.selected, .{output_path, compression_method, compressed_size, uncompressed_size, local_header_offset, end_offset, unix_mode});
+    }
+    if plan.selected.count == 0 {
+        free_remote_zip_plan(*plan);
+        return false, .{};
+    }
+
+    // 3. Sort by offset and coalesce nearby entries into batched HTTP Range requests.
+    quick_sort(plan.selected, entry => entry.local_header_offset);
+
+    for entry, index: plan.selected {
+        if plan.batches.count > 0 {
+            last := *plan.batches[plan.batches.count - 1];
+            gap := entry.local_header_offset - last.byte_end - 1;
+            merged_end := max(last.byte_end, entry.end_offset);
+            if gap <= ZIP_RANGE_MAX_GAP && (merged_end - last.byte_start + 1) <= ZIP_RANGE_MAX_BATCH {
+                last.last_entry = index;
+                last.byte_end   = merged_end;
+                continue;
+            }
+        }
+        array_add(*plan.batches, .{index, index, entry.local_header_offset, entry.end_offset});
+    }
+
+    for plan.batches plan.total_download_bytes += (it.byte_end - it.byte_start + 1);
+    return true, plan;
+}
+
+download_and_extract_remote_zip_partial :: (
+    url:                   string,
+    plan:                  *Remote_Zip_Plan,
+    label:                 string,
+    destination_directory: string,
+    staging_tag:           string,
+    lowercase_filenames    := false,
+    use_staging            := true,
+    extracted_count:       *int = null
+) -> bool {
+    print("Downloading % % files (% in % range requests, skipping %)...\n",
+          plan.selected.count, label, format_megabytes(plan.total_download_bytes), plan.batches.count,
+          format_megabytes(max(cast(s64) 0, plan.file_size - plan.total_download_bytes)));
+
+    staging_directory: string;
+    if use_staging {
+        staging_directory = create_staging_directory(destination_directory, staging_tag);
+    }
+    defer if use_staging free(staging_directory);
+    defer if use_staging && file_exists(staging_directory) delete_directory(staging_directory);
+
+    target_directory := ifx use_staging staging_directory else destination_directory;
+    make_directory_if_it_does_not_exist(target_directory, recursive = true);
+
+    requests := NewArray(plan.batches.count, Parallel_Request);
+    defer {
+        for requests free(it.range);
+        array_free(requests);
+    }
+    for batch, idx: plan.batches {
+        requests[idx] = .{
+            url           = url,
+            range         = sprint("%-%", batch.byte_start, batch.byte_end),
+            expected_size = batch.byte_end - batch.byte_start + 1,
+        };
+    }
+
+    Extract_Context :: struct {
+        plan:                   *Remote_Zip_Plan;
+        label:                  string;
+        target_directory:       string;
+        lowercase_filenames:    bool;
+        deferred_symlinks:      [..] Deferred_Symlink;
+        last_created_directory: string;
+        count:                  int;
+    }
+
+    ctx := Extract_Context.{
+        plan                = plan,
+        label               = label,
+        target_directory    = target_directory,
+        lowercase_filenames = lowercase_filenames,
+    };
+    defer free(ctx.last_created_directory);
+
+    on_batch_complete :: (batch_index: s64, chunk: string, user_data: *void) -> bool {
+        ctx := cast(*Extract_Context) user_data;
+        batch := ctx.plan.batches[batch_index];
+
+        for i: batch.first_entry..batch.last_entry {
+            auto_release_temp();
+            entry := ctx.plan.selected[i];
+            relative_offset := entry.local_header_offset - batch.byte_start;
+            if relative_offset < 0 || relative_offset + ZIP_LOCAL_HEADER_SIZE > chunk.count {
+                log_error("Truncated local ZIP header for '%' in %.", entry.output_path, ctx.label);
+                return false;
+            }
+            if read_little_endian(u32, chunk, relative_offset) != ZIP_LOCAL_HEADER_SIGNATURE {
+                log_error("Invalid local ZIP header for '%' in %.", entry.output_path, ctx.label);
+                return false;
+            }
+
+            local_name_length  := cast(s64) read_little_endian(u16, chunk, relative_offset + ZIP_LOCAL_OFFSET_NAME_LENGTH);
+            local_extra_length := cast(s64) read_little_endian(u16, chunk, relative_offset + ZIP_LOCAL_OFFSET_EXTRA_LENGTH);
+            data_offset := relative_offset + ZIP_LOCAL_HEADER_SIZE + local_name_length + local_extra_length;
+            if data_offset + entry.compressed_size > chunk.count {
+                log_error("Truncated ZIP payload for '%' in %.", entry.output_path, ctx.label);
+                return false;
+            }
+
+            payload: string;
+            allocated_payload := false;
+            if entry.uncompressed_size > 0 {
+                if entry.compression_method == ZIP_METHOD_STORED {
+                    payload = slice(chunk, data_offset, entry.uncompressed_size);
+                } else {
+                    output_buffer := alloc(entry.uncompressed_size);
+                    decoded := stbi_zlib_decode_noheader_buffer(
+                        output_buffer,
+                        cast(s32) entry.uncompressed_size,
+                        chunk.data + data_offset,
+                        cast(s32) entry.compressed_size,
+                    );
+                    if decoded != cast(s32) entry.uncompressed_size {
+                        free(output_buffer);
+                        log_error("Failed decompressing '%' in %.", entry.output_path, ctx.label);
+                        return false;
+                    }
+                    payload = string.{entry.uncompressed_size, output_buffer};
+                    allocated_payload = true;
+                }
+            }
+            defer if allocated_payload free(payload);
+
+            if ctx.lowercase_filenames {
+                lowercase_name := to_lower_copy(entry.output_path,, temp);
+                destination := tprint("%/%", ctx.target_directory, lowercase_name);
+                ensure_parent_directory(destination, *ctx.last_created_directory);
+                if !write_entire_file(destination, payload) {
+                    log_error("Failed to write '%'.", destination);
+                    return false;
+                }
+                if entry.output_path != lowercase_name {
+                    create_posix_symlink(lowercase_name, tprint("%/%", ctx.target_directory, entry.output_path));
+                }
+            } else {
+                destination := tprint("%/%", ctx.target_directory, entry.output_path);
+                if (entry.unix_mode & AE_IFMT) == AE_IFLNK {
+                    write_symlink(payload, destination, *ctx.deferred_symlinks, *ctx.last_created_directory);
+                } else {
+                    ensure_parent_directory(destination, *ctx.last_created_directory);
+                    if !write_entire_file(destination, payload) {
+                        log_error("Failed to write '%'.", destination);
+                        return false;
+                    }
+                    set_posix_permissions(destination, entry.unix_mode);
+                }
+            }
+            ctx.count += 1;
+        }
+        return true;
+    }
+
+    ok := http_get_parallel(requests, on_batch_complete, *ctx, show_progress = true);
+    resolve_deferred_symlinks(ctx.deferred_symlinks);
+    if !ok return false;
+
+    if extracted_count extracted_count.* += ctx.count;
+    if use_staging return commit_staging_directory(staging_directory, destination_directory);
+    return true;
 }
 
 // ============================================================================
@@ -846,36 +1540,73 @@ unpack_pbzx :: (payload: string) -> bool, string {
         return false, "";
     }
 
-    builder: String_Builder;
+    // Pre-pass: validate chunk framing and sum total uncompressed size so we allocate
+    // a single exact output buffer instead of copying hundreds of MB through String_Builders.
+    total_uncompressed_size: s64 = 0;
     position: s64 = PBZX_HEADER_SIZE;
+    while position + PBZX_CHUNK_HEADER_SIZE <= payload.count {
+        uncompressed_size := cast(s64) read_big_endian(u64, payload, position);
+        compressed_size   := cast(s64) read_big_endian(u64, payload, position + PBZX_CHUNK_COMPRESSED_SIZE_OFFSET);
+        position += PBZX_CHUNK_HEADER_SIZE;
+        if uncompressed_size < 0 || compressed_size < 0 || position + compressed_size > payload.count {
+            log_error("Truncated pbzx chunk at offset %.", position);
+            return false, "";
+        }
+        total_uncompressed_size += uncompressed_size;
+        position += compressed_size;
+    }
+    if total_uncompressed_size <= 0 {
+        log_error("macOS SDK pbzx payload is empty.");
+        return false, "";
+    }
+
+    output := string.{total_uncompressed_size, alloc(total_uncompressed_size)};
+    write_offset: s64 = 0;
+    position = PBZX_HEADER_SIZE;
 
     while position + PBZX_CHUNK_HEADER_SIZE <= payload.count {
         uncompressed_size := cast(s64) read_big_endian(u64, payload, position);
         compressed_size   := cast(s64) read_big_endian(u64, payload, position + PBZX_CHUNK_COMPRESSED_SIZE_OFFSET);
         position += PBZX_CHUNK_HEADER_SIZE;
 
-        if compressed_size < 0 || position + compressed_size > payload.count {
-            log_error("Truncated pbzx chunk at offset %.", position);
-            reset(*builder);
-            return false, "";
-        }
-
         chunk := slice(payload, position, compressed_size);
         position += compressed_size;
 
         if compressed_size == uncompressed_size && !begins_with(chunk, XZ_MAGIC) {
-            append(*builder, chunk);
+            memcpy(output.data + write_offset, chunk.data, compressed_size);
+            write_offset += compressed_size;
         } else {
-            ok, decompressed := decompress_raw_memory(chunk);
-            if !ok {
-                reset(*builder);
+            archive := archive_open_reader(chunk, from_memory = true, "pbzx chunk", raw_format = true);
+            if !archive {
+                free(output);
                 return false, "";
             }
-            append(*builder, decompressed);
-            free(decompressed);
+            defer archive_read_free(archive);
+
+            entry: *Archive_Entry;
+            if archive_read_next_header(archive, *entry) < ARCHIVE_WARN {
+                log_error("Failed reading pbzx chunk header: %", to_string(archive_error_string(archive)));
+                free(output);
+                return false, "";
+            }
+
+            remaining := uncompressed_size;
+            while remaining > 0 {
+                bytes_read := archive_read_data(archive, output.data + write_offset, cast(u64) remaining);
+                if bytes_read < 0 {
+                    log_error("Failed decompressing pbzx chunk: %", to_string(archive_error_string(archive)));
+                    free(output);
+                    return false, "";
+                }
+                if bytes_read == 0 break;
+                write_offset += bytes_read;
+                remaining    -= bytes_read;
+            }
         }
     }
-    return true, builder_to_string(*builder);
+
+    output.count = write_offset;
+    return true, output;
 }
 
 macos_package_is_newer :: (a: MacOS_SDK_Package, b: MacOS_SDK_Package) -> bool {
@@ -895,11 +1626,14 @@ macos_package_matches_version :: (package: MacOS_SDK_Package, version: string) -
 }
 
 find_macos_sdk_packages :: (catalog_xml: string) -> [..] MacOS_SDK_Package {
-    packages: [..] MacOS_SDK_Package;
+    Candidate :: struct {
+        package:             MacOS_SDK_Package;
+        server_metadata_url: string;
+        is_beta:             bool;
+    }
 
-    init_http_client();
-    curl := curl_easy_init();
-    defer if curl curl_easy_cleanup(curl);
+    candidates: [..] Candidate;
+    defer array_free(candidates);
 
     position: s64 = 0;
     while position < catalog_xml.count {
@@ -936,19 +1670,18 @@ find_macos_sdk_packages :: (catalog_xml: string) -> [..] MacOS_SDK_Package {
         size := ifx has_size_int string_to_int(size_text) else 0;
         if size < MACOS_MIN_SDK_PACKAGE_SIZE continue;
 
-        package := MacOS_SDK_Package.{filename = filename, url = url, size = size};
+        candidate := Candidate.{package = .{filename = filename, url = url, size = size}};
 
         // Extract product ID, PostDate, and ServerMetadataURL (.smd) from the enclosing product entry.
         relative_smd_key := find_index_from_right(lookback_slice, "<key>ServerMetadataURL</key>");
-        server_metadata_url: string;
         if relative_smd_key >= 0 {
-            _, server_metadata_url = xml_extract_tag(advance(lookback_slice, relative_smd_key), "string");
+            _, candidate.server_metadata_url = xml_extract_tag(advance(lookback_slice, relative_smd_key), "string");
             before_smd_key := slice(lookback_slice, 0, relative_smd_key);
             key_close := find_index_from_right(before_smd_key, "</key>");
             if key_close >= 0 {
                 key_open := find_index_from_right(slice(before_smd_key, 0, key_close), "<key>");
                 if key_open >= 0 {
-                    package.product_id = slice(before_smd_key, key_open + "<key>".count, key_close - (key_open + "<key>".count));
+                    candidate.package.product_id = slice(before_smd_key, key_open + "<key>".count, key_close - (key_open + "<key>".count));
                 }
             }
         }
@@ -956,37 +1689,59 @@ find_macos_sdk_packages :: (catalog_xml: string) -> [..] MacOS_SDK_Package {
         relative_post_key := find_substring(lookahead_slice, "<key>PostDate</key>");
         if relative_post_key >= 0 {
             has_date, raw_date := xml_extract_tag(advance(lookahead_slice, relative_post_key), "date");
-            if has_date package.post_date = slice(raw_date, 0, min(raw_date.count, MACOS_DATE_PREFIX_LENGTH));
+            if has_date candidate.package.post_date = slice(raw_date, 0, min(raw_date.count, MACOS_DATE_PREFIX_LENGTH));
         }
 
-        // Fetch the tiny (~1.4 KB) .smd metadata on one keep-alive handle to get CLT version and skip betas.
-        if server_metadata_url {
+        array_add(*candidates, candidate);
+    }
+
+    // Fetch all tiny (~1.4 KB) .smd metadata files concurrently to get CLT versions and skip betas.
+    smd_requests: [..] Parallel_Request;
+    smd_indices:  [..] s64;
+    defer {
+        for smd_requests free(it.response);
+        array_free(smd_requests);
+        array_free(smd_indices);
+    }
+    for candidates if it.server_metadata_url {
+        array_add(*smd_requests, .{url = it.server_metadata_url});
+        array_add(*smd_indices, it_index);
+    }
+
+    if http_get_parallel(smd_requests, show_progress = false) {
+        for smd_requests {
             auto_release_temp();
-            smd_ok, smd_xml := download_memory(server_metadata_url, existing_curl = curl);
-            if smd_ok {
-                defer free(smd_xml);
-                has_title_key, after_title := contains(smd_xml, "<key>title</key>");
-                if has_title_key {
-                    has_title, title := xml_extract_tag(after_title, "string");
-                    if has_title && contains_nocase(title, "beta") continue;
+            candidate := *candidates[smd_indices[it_index]];
+            smd_xml := it.response;
+            has_title_key, after_title := contains(smd_xml, "<key>title</key>");
+            if has_title_key {
+                has_title, title := xml_extract_tag(after_title, "string");
+                if has_title && contains_nocase(title, "beta") {
+                    candidate.is_beta = true;
+                    continue;
                 }
-                has_version_key, after_version := contains(smd_xml, "<key>CFBundleShortVersionString</key>");
-                if has_version_key {
-                    has_version, clt_version := xml_extract_tag(after_version, "string");
-                    if has_version {
-                        package.clt_version = copy_string(clt_version);
-                        major, major_ok, after_major := string_to_int(clt_version);
-                        if major_ok package.major_version = cast(s32) major;
-                        if begins_with(after_major, ".") {
-                            minor, minor_ok := string_to_int(advance(after_major, 1));
-                            if minor_ok package.minor_version = cast(s32) minor;
-                        }
+            }
+            has_version_key, after_version := contains(smd_xml, "<key>CFBundleShortVersionString</key>");
+            if has_version_key {
+                has_version, clt_version := xml_extract_tag(after_version, "string");
+                if has_version {
+                    candidate.package.clt_version = copy_string(clt_version);
+                    major, major_ok, after_major := string_to_int(clt_version);
+                    if major_ok candidate.package.major_version = cast(s32) major;
+                    if begins_with(after_major, ".") {
+                        minor, minor_ok := string_to_int(advance(after_major, 1));
+                        if minor_ok candidate.package.minor_version = cast(s32) minor;
                     }
                 }
             }
         }
+    }
 
-        // Keep only the newest release per CLT major version so the list stays concise.
+    // Keep only the newest non-beta release per CLT major version so the list stays concise.
+    packages: [..] MacOS_SDK_Package;
+    for candidate: candidates {
+        if candidate.is_beta continue;
+        package := candidate.package;
         replaced := false;
         for * existing: packages {
             same_major := package.major_version > 0 && existing.major_version == package.major_version;
@@ -1005,7 +1760,7 @@ find_macos_sdk_packages :: (catalog_xml: string) -> [..] MacOS_SDK_Package {
 
 install_macos_sdk :: (output_directory: string, list_only: bool, version: string) -> bool {
     print("Querying Apple Software Update catalog...\n");
-    catalog_ok, catalog_xml := download_memory(APPLE_SUCATALOG_URL);
+    catalog_ok, catalog_xml := download_memory_cached(APPLE_SUCATALOG_URL, "apple_sucatalog.plist");
     if !catalog_ok return false;
     defer free(catalog_xml);
 
@@ -1437,18 +2192,18 @@ CFFILE_OFFSET_UNCOMPRESSED_SIZE :: 0;
 CFFILE_OFFSET_FOLDER_OFFSET     :: 4;
 CFFILE_OFFSET_FOLDER_INDEX      :: 8;
 
-extract_cab_memory :: (data: string, label: string, output_directory: string) -> bool {
-    if data.count < CAB_HEADER_SIZE || !begins_with(data, CAB_MAGIC) {
-        return extract_archive(data, output_directory, from_memory = true, label = label);
-    }
+Windows_Cab_Target :: struct {
+    cabinet_key:           string;
+    filename:              string;
+    destination_directory: string;
+}
 
-    coff_files := cast(s64) read_little_endian(u32, data, CAB_OFFSET_COFF_FILES);
-    file_count := cast(s64) read_little_endian(u16, data, CAB_OFFSET_FILE_COUNT);
-    if coff_files < CAB_HEADER_SIZE || coff_files >= data.count || file_count <= 0 {
-        return extract_archive(data, output_directory, from_memory = true, label = label);
-    }
-
+// Normalizes a Windows SDK CAB in memory (deduplicating/sorting CFFILE entries so
+// libarchive sees monotonic order) and extracts only the requested cabinet keys
+// directly to their destination directories without writing unneeded files to disk.
+extract_cab_memory_filtered :: (data: string, label: string, targets: [] Windows_Cab_Target, extracted_count: *int) -> bool {
     auto_release_temp();
+
     Cab_Entry :: struct {
         folder:            u16;
         folder_offset:     u32;
@@ -1462,76 +2217,126 @@ extract_cab_memory :: (data: string, label: string, output_directory: string) ->
         alias:     string;
     }
 
-    kept:    [..] Cab_Entry;
     aliases: [..] Cab_Alias;
-    kept.allocator    = temp;
     aliases.allocator = temp;
 
-    position := coff_files;
-    parsed_ok := true;
-    for _: 0..file_count-1 {
-        if position + CAB_CFFILE_FIXED_SIZE > data.count {
-            parsed_ok = false;
-            break;
-        }
-        entry_start       := position;
-        uncompressed_size := read_little_endian(u32, data, position + CFFILE_OFFSET_UNCOMPRESSED_SIZE);
-        folder_offset     := read_little_endian(u32, data, position + CFFILE_OFFSET_FOLDER_OFFSET);
-        folder            := read_little_endian(u16, data, position + CFFILE_OFFSET_FOLDER_INDEX);
-        position += CAB_CFFILE_FIXED_SIZE;
+    if data.count >= CAB_HEADER_SIZE && begins_with(data, CAB_MAGIC) {
+        coff_files := cast(s64) read_little_endian(u32, data, CAB_OFFSET_COFF_FILES);
+        file_count := cast(s64) read_little_endian(u16, data, CAB_OFFSET_FILE_COUNT);
+        if coff_files >= CAB_HEADER_SIZE && coff_files < data.count && file_count > 0 {
+            kept: [..] Cab_Entry;
+            kept.allocator = temp;
 
-        name_start := position;
-        while position < data.count && data[position] != 0 position += 1;
-        if position >= data.count {
-            parsed_ok = false;
-            break;
-        }
-        name := copy_temporary_string(slice(data, name_start, position - name_start));
-        position += 1; // NUL terminator
+            position := coff_files;
+            parsed_ok := true;
+            for _: 0..file_count-1 {
+                if position + CAB_CFFILE_FIXED_SIZE > data.count {
+                    parsed_ok = false;
+                    break;
+                }
+                entry_start       := position;
+                uncompressed_size := read_little_endian(u32, data, position + CFFILE_OFFSET_UNCOMPRESSED_SIZE);
+                folder_offset     := read_little_endian(u32, data, position + CFFILE_OFFSET_FOLDER_OFFSET);
+                folder            := read_little_endian(u16, data, position + CFFILE_OFFSET_FOLDER_INDEX);
+                position += CAB_CFFILE_FIXED_SIZE;
 
-        duplicate_of: string;
-        for kept {
-            if it.folder == folder && it.folder_offset == folder_offset && it.uncompressed_size == uncompressed_size {
-                duplicate_of = it.name;
-                break;
+                name_start := position;
+                while position < data.count && data[position] != 0 position += 1;
+                if position >= data.count {
+                    parsed_ok = false;
+                    break;
+                }
+                name := normalize_archive_path(slice(data, name_start, position - name_start));
+                position += 1; // NUL terminator
+
+                duplicate_of: string;
+                for kept {
+                    if it.folder == folder && it.folder_offset == folder_offset && it.uncompressed_size == uncompressed_size {
+                        duplicate_of = it.name;
+                        break;
+                    }
+                }
+
+                if duplicate_of {
+                    array_add(*aliases, .{duplicate_of, name});
+                } else {
+                    array_add(*kept, .{folder, folder_offset, uncompressed_size, name, entry_start - coff_files, position - entry_start});
+                }
+            }
+
+            if parsed_ok {
+                // Sort unique CFFILE entries by (folder, folder_offset) so libarchive sees monotonic order.
+                quick_sort(kept, entry => ((cast(u64) entry.folder) << 32) | cast(u64) entry.folder_offset);
+
+                original_table := copy_temporary_string(slice(data, coff_files, position - coff_files));
+                write_little_endian(data, CAB_OFFSET_FILE_COUNT, cast(u16) kept.count);
+                write_position := coff_files;
+                for kept {
+                    memcpy(data.data + write_position, original_table.data + it.raw_offset, it.raw_length);
+                    write_position += it.raw_length;
+                }
             }
         }
-
-        if duplicate_of {
-            array_add(*aliases, .{duplicate_of, name});
-        } else {
-            array_add(*kept, .{folder, folder_offset, uncompressed_size, name, entry_start - coff_files, position - entry_start});
-        }
     }
 
-    if parsed_ok {
-        // Sort unique CFFILE entries by (folder, folder_offset) so libarchive sees monotonic order.
-        quick_sort(kept, entry => ((cast(u64) entry.folder) << 32) | cast(u64) entry.folder_offset);
+    // Map each canonical CAB entry name to all wanted output targets (resolving aliases).
+    Target_List :: struct {
+        items: [..] Windows_Cab_Target;
+    }
+    targets_by_canonical: Table(string, Target_List);
+    targets_by_canonical.allocator = temp;
 
-        original_table := copy_temporary_string(slice(data, coff_files, position - coff_files));
-        write_little_endian(data, CAB_OFFSET_FILE_COUNT, cast(u16) kept.count);
-        write_position := coff_files;
-        for kept {
-            memcpy(data.data + write_position, original_table.data + it.raw_offset, it.raw_length);
-            write_position += it.raw_length;
+    for target: targets {
+        canonical_key := target.cabinet_key;
+        for aliases if it.alias == canonical_key {
+            canonical_key = it.canonical;
+            break;
         }
+        list := table_find_pointer(*targets_by_canonical, canonical_key);
+        if !list {
+            new_list: Target_List;
+            new_list.items.allocator = temp;
+            list = table_add(*targets_by_canonical, canonical_key, new_list);
+        }
+        array_add(*list.items, target);
     }
 
-    if !extract_archive(data, output_directory, from_memory = true, label = label) return false;
+    archive := archive_open_reader(data, from_memory = true, label);
+    if !archive return false;
+    defer archive_read_free(archive);
 
-    for aliases {
-        source_relative      := copy_temporary_string(it.canonical);
-        destination_relative := copy_temporary_string(it.alias);
-        path_overwrite_separators(source_relative, "/");
-        path_overwrite_separators(destination_relative, "/");
-        source_path      := tprint("%/%", output_directory, source_relative);
-        destination_path := tprint("%/%", output_directory, destination_relative);
-        if file_exists(source_path) && !file_exists(destination_path) {
-            ensure_parent_directory(destination_path);
-            if !copy_file(source_path, destination_path) {
-                log_error("Failed copying deduplicated CAB entry '%' -> '%'.", source_path, destination_path);
+    last_created_directory: string;
+    defer free(last_created_directory);
+
+    entry: *Archive_Entry;
+    while true {
+        status := archive_read_next_header(archive, *entry);
+        if status == ARCHIVE_EOF break;
+        if status < ARCHIVE_WARN {
+            log_error("Archive read error in '%': %", label, to_string(archive_error_string(archive)));
+            return false;
+        }
+
+        entry_name := normalize_archive_path(to_string(archive_entry_pathname(entry)));
+        list := table_find_pointer(*targets_by_canonical, entry_name);
+        if !list continue;
+
+        read_ok, payload := archive_read_entry_to_memory(archive, label);
+        if !read_ok return false;
+        defer free(payload);
+
+        for target: list.items {
+            lowercase_name := to_lower_copy(target.filename,, temp);
+            destination_path := tprint("%/%", target.destination_directory, lowercase_name);
+            ensure_parent_directory(destination_path, *last_created_directory);
+            if !write_entire_file(destination_path, payload) {
+                log_error("Failed to write '%'.", destination_path);
                 return false;
             }
+            if target.filename != lowercase_name {
+                create_posix_symlink(lowercase_name, tprint("%/%", target.destination_directory, target.filename));
+            }
+            extracted_count.* += 1;
         }
     }
     return true;
@@ -1715,27 +2520,16 @@ WINDOWS_SDK_MSI_SPECS :: Windows_MSI_Spec.[
     .{"Universal CRT Headers Libraries and Sources-x86_en-us.msi", "/ucrt/x64", "sdk/lib/ucrt/x86_64", "ucrt"},
 ];
 
-// Downloads one small (~550 KB) Windows SDK MSI and parses its tables to determine
-// the exact .lib files and CAB archives required for x64 cross-compilation.
-plan_windows_msi_libs :: (
-    spec:          Windows_MSI_Spec,
-    payloads:      [] VS_Payload,
-    sdk_id:        string,
-    existing_curl: *CURL
+// Parses one Windows SDK MSI buffer to determine the exact .lib files and CAB
+// archives required for x64 cross-compilation.
+parse_windows_msi_libs :: (
+    spec:      Windows_MSI_Spec,
+    msi_bytes: string,
+    msi_size:  s64
 ) -> (bool, Windows_MSI_Plan) {
     auto_release_temp();
 
-    plan := Windows_MSI_Plan.{spec = spec};
-    msi_found, msi_payload := find_payload(payloads, spec.msi_payload_name);
-    if !msi_found {
-        log_error("Could not find MSI payload '%' in %.", spec.msi_payload_name, sdk_id);
-        return false, plan;
-    }
-    plan.msi_size = msi_payload.size;
-
-    download_ok, msi_bytes := download_memory(msi_payload.url, existing_curl = existing_curl);
-    if !download_ok return false, plan;
-    defer free(msi_bytes);
+    plan := Windows_MSI_Plan.{spec = spec, msi_size = msi_size};
 
     // Parse MSI metadata in temp storage and copy only the matched file/cabinet names out.
     caller_allocator := context.allocator;
@@ -1836,51 +2630,11 @@ plan_windows_msi_libs :: (
     return true, plan;
 }
 
-extract_windows_msi_plan :: (
-    plan:                  *Windows_MSI_Plan,
-    payloads:              [] VS_Payload,
-    sdk_id:                string,
-    destination_directory: string
-) -> bool {
-    auto_release_temp();
-
-    cabinet_directory := create_temp_directory(tprint("cab_%", plan.spec.tag));
-    defer free(cabinet_directory);
-    defer delete_directory(cabinet_directory);
-
-    for cabinet: plan.needed_cabinets {
-        cabinet_found, cabinet_payload := find_payload(payloads, cabinet);
-        if !cabinet_found {
-            log_error("Could not find CAB '%' in % payloads.", cabinet, sdk_id);
-            return false;
-        }
-        print("Downloading % (%, %)...\n", cabinet, format_megabytes(cabinet_payload.size), plan.spec.tag);
-        cabinet_ok, cabinet_bytes := download_memory(cabinet_payload.url, show_progress = true);
-        if !cabinet_ok return false;
-        extracted := extract_cab_memory(cabinet_bytes, cabinet, cabinet_directory);
-        free(cabinet_bytes);
-        if !extracted return false;
-    }
-
-    make_directory_if_it_does_not_exist(destination_directory, recursive = true);
-    copied_count := 0;
-    for wanted: plan.wanted_files {
-        source_path := tprint("%/%", cabinet_directory, wanted.cabinet_key);
-        if !file_exists(source_path) continue;
-        lowercase_name := to_lower_copy(wanted.filename,, temp);
-        destination_path := tprint("%/%", destination_directory, lowercase_name);
-        if !copy_file(source_path, destination_path) {
-            log_error("Failed to copy % -> %", source_path, destination_path);
-            return false;
-        }
-        if wanted.filename != lowercase_name {
-            create_posix_symlink(lowercase_name, tprint("%/%", destination_directory, wanted.filename));
-        }
-        copied_count += 1;
-    }
-
-    print("Installed % libraries into %\n", copied_count, destination_directory);
-    return copied_count > 0;
+windows_crt_vsix_should_extract :: (relative_path: string) -> (bool, string) {
+    found, filename := contains(relative_path, "/lib/x64/");
+    if !found || !filename || contains(filename, #char "/") return false, "";
+    if !ends_with_nocase(filename, ".lib") && !ends_with_nocase(filename, ".obj") return false, "";
+    return true, filename;
 }
 
 install_windows_sdk :: (output_directory: string, list_only: bool, version: string) -> bool {
@@ -1896,8 +2650,9 @@ install_windows_sdk :: (output_directory: string, list_only: bool, version: stri
         return false;
     }
 
-    print("Downloading VisualStudio.vsman...\n");
-    manifest_ok, manifest := download_memory(manifest_url, show_progress = true);
+    manifest_cache_name := tprint("vsman_%.json", formatInt(fnv1a_64(manifest_url), base = 16));
+    print("Loading VisualStudio.vsman...\n");
+    manifest_ok, manifest := download_memory_cached(manifest_url, manifest_cache_name, show_progress = true, immutable = true, prune_prefix = "vsman_");
     if !manifest_ok return false;
     defer free(manifest);
 
@@ -1929,24 +2684,33 @@ install_windows_sdk :: (output_directory: string, list_only: bool, version: stri
         }
     }
 
-    // Resolve the selected SDK's 3 small MSIs up front so we know the exact partial
-    // download size before listing or installing (and reuse the plans during install).
+    // Download the 3 small MSIs concurrently and parse their tables up front.
     print("Inspecting % MSI tables for x64 libraries...\n", selected_sdk.id);
     msi_plans: [WINDOWS_SDK_MSI_SPECS.count] Windows_MSI_Plan;
+    msi_requests: [WINDOWS_SDK_MSI_SPECS.count] Parallel_Request;
 
-    init_http_client();
-    msi_curl := curl_easy_init();
-    defer if msi_curl curl_easy_cleanup(msi_curl);
+    for spec, spec_index: WINDOWS_SDK_MSI_SPECS {
+        msi_found, msi_payload := find_payload(selected_sdk.payloads, spec.msi_payload_name);
+        if !msi_found {
+            log_error("Could not find MSI payload '%' in %.", spec.msi_payload_name, selected_sdk.id);
+            return false;
+        }
+        msi_requests[spec_index] = .{url = msi_payload.url, expected_size = msi_payload.size};
+    }
+
+    defer for msi_requests free(it.response);
+    if !http_get_parallel(msi_requests, show_progress = false) return false;
+    for spec, spec_index: WINDOWS_SDK_MSI_SPECS {
+        plan_ok, plan := parse_windows_msi_libs(spec, msi_requests[spec_index].response, msi_requests[spec_index].expected_size);
+        msi_plans[spec_index] = plan;
+        if !plan_ok return false;
+    }
 
     sdk_partial_bytes: s64 = 0;
     counted_cabinets: [..] string;
     defer array_free(counted_cabinets);
 
-    for spec, spec_index: WINDOWS_SDK_MSI_SPECS {
-        plan_ok, plan := plan_windows_msi_libs(spec, selected_sdk.payloads, selected_sdk.id, msi_curl);
-        msi_plans[spec_index] = plan;
-        if !plan_ok return false;
-
+    for plan: msi_plans {
         sdk_partial_bytes += plan.msi_size;
         for cabinet: plan.needed_cabinets {
             if array_add_if_unique(*counted_cabinets, cabinet) {
@@ -1956,12 +2720,42 @@ install_windows_sdk :: (output_directory: string, list_only: bool, version: stri
         }
     }
 
-    crt_desktop_bytes := sum_payload_sizes(crt_desktop.payloads, ".vsix");
-    crt_store_bytes   := sum_payload_sizes(crt_store.payloads, ".vsix");
-    total_bytes       := crt_desktop_bytes + crt_store_bytes + sdk_partial_bytes;
+    // Plan partial HTTP-Range extraction for both CRT .vsix archives (skips /spectre, /onecore, .pdb, etc.).
+    CRT_Component :: struct {
+        label:    string;
+        tag:      string;
+        package:  VS_Package;
+        vsix:     VS_Payload;
+        plan_ok:  bool;
+        plan:     Remote_Zip_Plan;
+    }
 
-    print("Selected CRT Desktop: % (%)\n", crt_desktop.id, format_megabytes(crt_desktop_bytes));
-    print("Selected CRT Store:   % (%)\n", crt_store.id,   format_megabytes(crt_store_bytes));
+    crt_components := CRT_Component.[
+        .{label = "Selected CRT Desktop:", tag = "crt_desktop", package = crt_desktop},
+        .{label = "Selected CRT Store:  ", tag = "crt_store",   package = crt_store},
+    ];
+    defer for * crt_components free_remote_zip_plan(*it.plan);
+
+    total_bytes := sdk_partial_bytes;
+    for * crt_components {
+        vsix_found, vsix_payload := find_payload(it.package.payloads, ".vsix");
+        if !vsix_found {
+            log_error("No .vsix payload found in %.", it.package.id);
+            return false;
+        }
+        it.vsix = vsix_payload;
+        // Pass known_size=0 because VS manifest sizes can drift slightly from CDN Content-Length.
+        it.plan_ok, it.plan = plan_remote_zip_partial(vsix_payload.url, 0, it.package.id, unwrap_root = false, windows_crt_vsix_should_extract, quiet = true);
+        component_bytes := ifx it.plan_ok it.plan.total_download_bytes else vsix_payload.size;
+        total_bytes += component_bytes;
+
+        if it.plan_ok {
+            print("% % (% partial of % full)\n", it.label, it.package.id, format_megabytes(component_bytes), format_megabytes(vsix_payload.size));
+        } else {
+            print("% % (%)\n", it.label, it.package.id, format_megabytes(component_bytes));
+        }
+    }
+
     print("Selected SDK:         % (% partial of % full)\n",
           selected_sdk.id, format_megabytes(sdk_partial_bytes), format_megabytes(selected_sdk.total_size));
     print("Total download size:  %\n", format_megabytes(total_bytes));
@@ -1971,24 +2765,28 @@ install_windows_sdk :: (output_directory: string, list_only: bool, version: stri
     defer free(staging_directory);
     defer if file_exists(staging_directory) delete_directory(staging_directory);
 
-    // 1. MSVC CRT x64 libs (Desktop + Store .vsix packages), streamed straight from memory.
+    // 1. MSVC CRT x64 libs (Desktop + Store .vsix packages), partial via HTTP Range with full fallback.
     crt_destination := tprint("%/crt/lib/x86_64", staging_directory);
     make_directory_if_it_does_not_exist(crt_destination, recursive = true);
 
-    extract_crt_vsix :: (package_id: string, payloads: [] VS_Payload, crt_destination: string, count: *int) -> bool {
-        vsix_found, vsix_payload := find_payload(payloads, ".vsix");
-        if !vsix_found {
-            log_error("No .vsix payload found in %.", package_id);
-            return false;
-        }
-        print("Downloading % (%)...\n", package_id, format_megabytes(vsix_payload.size));
-        download_ok, vsix_bytes := download_memory(vsix_payload.url, show_progress = true);
+    crt_count := 0;
+    for * crt_components {
+        partial_ok := it.plan_ok && download_and_extract_remote_zip_partial(
+            it.vsix.url, *it.plan, it.package.id, crt_destination, it.tag,
+            lowercase_filenames = true, use_staging = false, extracted_count = *crt_count);
+        if partial_ok continue;
+
+        print("Downloading % (%)...\n", it.package.id, format_megabytes(it.vsix.size));
+        download_ok, vsix_bytes := download_memory(it.vsix.url, show_progress = true);
         if !download_ok return false;
         defer free(vsix_bytes);
 
-        archive := archive_open_reader(vsix_bytes, from_memory = true, package_id);
+        archive := archive_open_reader(vsix_bytes, from_memory = true, it.package.id);
         if !archive return false;
         defer archive_read_free(archive);
+
+        last_created_directory: string;
+        defer free(last_created_directory);
 
         entry: *Archive_Entry;
         while true {
@@ -2002,36 +2800,79 @@ install_windows_sdk :: (output_directory: string, list_only: bool, version: stri
 
             entry_path := tprint("/%", to_string(archive_entry_pathname(entry)));
             path_overwrite_separators(entry_path, "/");
-            found, filename := contains(entry_path, "/lib/x64/");
-            if !found || !filename || contains(filename, #char "/") continue;
+            keep, filename := windows_crt_vsix_should_extract(entry_path);
+            if !keep continue;
 
             lowercase_name := to_lower_copy(filename,, temp);
-            if !ends_with(lowercase_name, ".lib") && !ends_with(lowercase_name, ".obj") continue;
-
             destination := tprint("%/%", crt_destination, lowercase_name);
-            if !archive_write_entry_to_file(archive, destination, filename, package_id) return false;
-            if filename != lowercase_name {
-                create_posix_symlink(lowercase_name, tprint("%/%", crt_destination, filename));
-            }
-            count.* += 1;
+            if !archive_write_entry_to_file(archive, destination, filename, it.package.id, *last_created_directory) return false;
+            if filename != lowercase_name create_posix_symlink(lowercase_name, tprint("%/%", crt_destination, filename));
+            crt_count += 1;
         }
-        return true;
     }
 
-    crt_count := 0;
-    if !extract_crt_vsix(crt_desktop.id, crt_desktop.payloads, crt_destination, *crt_count) return false;
-    if !extract_crt_vsix(crt_store.id,   crt_store.payloads,   crt_destination, *crt_count) return false;
     if crt_count == 0 {
         log_error("No CRT x64 libraries found.");
         return false;
     }
     print("Installed % CRT files into %\n", crt_count, crt_destination);
 
-    // 2. Windows SDK UM + UCRT x64 libs using the already-resolved MSI plans.
-    for * plan: msi_plans {
+    // 2. Download all needed Windows SDK CABs concurrently and extract wanted .lib files directly.
+    all_targets: [..] Windows_Cab_Target;
+    defer array_free(all_targets);
+
+    unique_cabinets: [..] VS_Payload;
+    defer array_free(unique_cabinets);
+    seen_cabinets: [..] string;
+    defer array_free(seen_cabinets);
+
+    for plan: msi_plans {
         destination := tprint("%/%", staging_directory, plan.spec.destination_subpath);
-        if !extract_windows_msi_plan(plan, selected_sdk.payloads, selected_sdk.id, destination) return false;
+        make_directory_if_it_does_not_exist(destination, recursive = true);
+        for wanted: plan.wanted_files {
+            array_add(*all_targets, .{wanted.cabinet_key, wanted.filename, destination});
+        }
+        for cabinet: plan.needed_cabinets {
+            if array_add_if_unique(*seen_cabinets, cabinet) {
+                cabinet_found, cabinet_payload := find_payload(selected_sdk.payloads, cabinet);
+                if !cabinet_found {
+                    log_error("Could not find CAB '%' in % payloads.", cabinet, selected_sdk.id);
+                    return false;
+                }
+                array_add(*unique_cabinets, cabinet_payload);
+            }
+        }
     }
+
+    cab_requests := NewArray(unique_cabinets.count, Parallel_Request);
+    defer array_free(cab_requests);
+    cab_total_bytes: s64 = 0;
+    for unique_cabinets {
+        cab_requests[it_index] = .{url = it.url, expected_size = it.size};
+        cab_total_bytes += it.size;
+    }
+
+    print("Downloading % Windows SDK CAB archives (%)...\n", unique_cabinets.count, format_megabytes(cab_total_bytes));
+
+    Cab_Extract_Context :: struct {
+        cabinets:        [] VS_Payload;
+        targets:         [] Windows_Cab_Target;
+        extracted_count: int;
+    }
+    cab_ctx := Cab_Extract_Context.{cabinets = unique_cabinets, targets = all_targets};
+
+    on_cab_complete :: (index: s64, cab_bytes: string, user_data: *void) -> bool {
+        ctx := cast(*Cab_Extract_Context) user_data;
+        label := path_filename(ctx.cabinets[index].filename);
+        return extract_cab_memory_filtered(cab_bytes, label, ctx.targets, *ctx.extracted_count);
+    }
+
+    if !http_get_parallel(cab_requests, on_cab_complete, *cab_ctx, show_progress = true) return false;
+    if cab_ctx.extracted_count == 0 {
+        log_error("No Windows SDK libraries were extracted.");
+        return false;
+    }
+    print("Installed % Windows SDK libraries\n", cab_ctx.extracted_count);
 
     if !commit_staging_directory(staging_directory, output_directory) return false;
     print("Windows CRT + SDK x64 libraries installed to %\n", output_directory);
@@ -2145,51 +2986,7 @@ install_linux_sysroot :: (output_directory: string, list_only: bool, version: st
 // Android SDK + NDK installer (Google repository2-3.xml -> no sdkmanager/Java)
 // ============================================================================
 
-// ZIP End of Central Directory (EOCD), Central Directory, and Local File Header constants.
-ZIP_EOCD_SIGNATURE                             :: 0x06054b50;
-ZIP64_LOCATOR_SIGNATURE                        :: 0x07064b50;
-ZIP64_EOCD_SIGNATURE                           :: 0x06064b50;
-ZIP_CENTRAL_DIRECTORY_HEADER_SIGNATURE         :: 0x02014b50;
-ZIP_LOCAL_HEADER_SIGNATURE                     :: 0x04034b50;
-
-ZIP_EOCD_MIN_SIZE                              :: 22;
-ZIP_MAX_COMMENT_SIZE                           :: 65535;
-ZIP_MAX_TAIL_SIZE                              :: ZIP_EOCD_MIN_SIZE + ZIP_MAX_COMMENT_SIZE;
-ZIP_EOCD_OFFSET_CENTRAL_DIRECTORY_SIZE         :: 12;
-ZIP_EOCD_OFFSET_CENTRAL_DIRECTORY_OFFSET       :: 16;
-
-ZIP64_LOCATOR_SIZE                             :: 20;
-ZIP64_LOCATOR_OFFSET_EOCD                      :: 8;
-ZIP64_EOCD_MIN_SIZE                            :: 56;
-ZIP64_EOCD_OFFSET_CENTRAL_DIRECTORY_SIZE       :: 40;
-ZIP64_EOCD_OFFSET_CENTRAL_DIRECTORY_OFFSET     :: 48;
-ZIP64_EXTRA_TAG                                :: 0x0001;
-ZIP64_SENTINEL_U32                             :: 0xFFFFFFFF;
-ZIP_EXTRA_FIELD_HEADER_SIZE                    :: 4;
-
-ZIP_CENTRAL_DIRECTORY_HEADER_SIZE              :: 46;
-ZIP_CENTRAL_DIRECTORY_OFFSET_METHOD            :: 10;
-ZIP_CENTRAL_DIRECTORY_OFFSET_COMPRESSED_SIZE   :: 20;
-ZIP_CENTRAL_DIRECTORY_OFFSET_UNCOMPRESSED_SIZE :: 24;
-ZIP_CENTRAL_DIRECTORY_OFFSET_NAME_LENGTH       :: 28;
-ZIP_CENTRAL_DIRECTORY_OFFSET_EXTRA_LENGTH      :: 30;
-ZIP_CENTRAL_DIRECTORY_OFFSET_COMMENT_LENGTH    :: 32;
-ZIP_CENTRAL_DIRECTORY_OFFSET_EXTERNAL_ATTRIBUTES :: 38;
-ZIP_CENTRAL_DIRECTORY_OFFSET_LOCAL_OFFSET      :: 42;
-
-ZIP_LOCAL_HEADER_SIZE                          :: 30;
-ZIP_LOCAL_OFFSET_NAME_LENGTH                   :: 26;
-ZIP_LOCAL_OFFSET_EXTRA_LENGTH                  :: 28;
-ZIP_LOCAL_EXTRA_SLACK                          :: 512;
-
-ZIP_METHOD_STORED                              :: 0;
-ZIP_METHOD_DEFLATE                             :: 8;
-ZIP_UNIX_MODE_SHIFT                            :: 16;
-ZIP_UNIX_MODE_MASK                             :: 0xFFFF;
-
-NDK_RANGE_MAX_GAP                              :: 64 * 1024;
-NDK_RANGE_MAX_BATCH                            :: 8 * 1024 * 1024;
-ANDROID_MIN_LISTED_API                         :: 21; // Modern NDK baseline (Android 5.0+)
+ANDROID_MIN_LISTED_API :: 21; // Modern NDK baseline (Android 5.0+)
 
 Android_Package :: struct {
     path:  string;
@@ -2303,303 +3100,54 @@ extract_zip_unwrapping_root :: (zip_path: string, destination_directory: string,
     return commit_staging_directory(source_directory, destination_directory);
 }
 
-android_ndk_should_extract :: (relative_path: string) -> bool {
-    if relative_path == "source.properties" || begins_with(relative_path, "meta/") return true;
+android_ndk_should_extract :: (relative_path: string) -> (bool, string) {
+    if relative_path == "source.properties" || begins_with(relative_path, "meta/") return true, relative_path;
 
     #if OS == .WINDOWS  HOST_TAG :: "windows-x86_64";
     #if OS == .MACOS    HOST_TAG :: "darwin-x86_64";
     #if OS == .LINUX    HOST_TAG :: "linux-x86_64";
 
     TOOLCHAIN_PREFIX :: #run sprint("toolchains/llvm/prebuilt/%/", HOST_TAG);
-    if !begins_with(relative_path, TOOLCHAIN_PREFIX) return false;
+    if !begins_with(relative_path, TOOLCHAIN_PREFIX) return false, "";
     subpath := advance(relative_path, TOOLCHAIN_PREFIX.count);
 
-    if begins_with(subpath, "sysroot/usr/lib/aarch64-linux-android/") return true;
-    if begins_with(subpath, "sysroot/usr/lib/x86_64-linux-android/")  return true;
-    if begins_with(subpath, "bin/") && ends_with(subpath, ".dll")     return true;
-    if begins_with(subpath, "lib/libxml2")                            return true;
-    if (begins_with(subpath, "lib/libc++") || begins_with(subpath, "lib/libunwind")) && ends_with(subpath, ".dylib") return true;
+    if begins_with(subpath, "sysroot/usr/lib/aarch64-linux-android/") return true, relative_path;
+    if begins_with(subpath, "sysroot/usr/lib/x86_64-linux-android/")  return true, relative_path;
+    if begins_with(subpath, "bin/") && ends_with(subpath, ".dll")     return true, relative_path;
+    if begins_with(subpath, "lib/libxml2")                            return true, relative_path;
+    if (begins_with(subpath, "lib/libc++") || begins_with(subpath, "lib/libunwind")) && ends_with(subpath, ".dylib") return true, relative_path;
     if begins_with(subpath, "lib/clang/")
        && (ends_with(subpath, "libclang_rt.builtins-aarch64-android.a")
-        || ends_with(subpath, "libclang_rt.builtins-x86_64-android.a")) return true;
+        || ends_with(subpath, "libclang_rt.builtins-x86_64-android.a")) return true, relative_path;
 
     for string.["bin/lld", "bin/lld.exe", "bin/ld.lld", "bin/ld.lld.exe", "bin/llvm-symbolizer", "bin/llvm-symbolizer.exe"] {
-        if subpath == it return true;
+        if subpath == it return true, relative_path;
     }
-    return false;
+    return false, "";
 }
 
-Remote_Zip_Entry :: struct {
-    relative_path:       string; // Borrows directly from Android_NDK_Partial_Plan.central_directory
-    compression_method:  u16;
-    compressed_size:     s64;
-    uncompressed_size:   s64;
-    local_header_offset: s64;
-    end_offset:          s64;
-    unix_mode:           u32;
+android_platform_should_extract :: (relative_path: string) -> (bool, string) {
+    if begins_with(relative_path, "optional/") return true, relative_path;
+    for string.["android.jar", "build.prop", "source.properties", "sdk.properties", "package.xml", "framework.aidl", "core-for-system-modules.jar", "uiautomator.jar"] {
+        if relative_path == it return true, relative_path;
+    }
+    return false, "";
 }
 
-Range_Batch :: struct {
-    first_entry: s64;
-    last_entry:  s64;
-    byte_start:  s64;
-    byte_end:    s64; // inclusive
-}
-
-Android_NDK_Partial_Plan :: struct {
-    file_size:            s64;
-    total_download_bytes: s64;
-    central_directory:    string;
-    selected:             [..] Remote_Zip_Entry;
-    batches:              [..] Range_Batch;
-}
-
-free_android_ndk_partial_plan :: (plan: *Android_NDK_Partial_Plan) {
-    array_free(plan.batches);
-    array_free(plan.selected);
-    free(plan.central_directory);
-}
-
-// Inspect the remote NDK ZIP's Central Directory via HTTP Range requests to compute
-// the exact subset of files and byte ranges to download (~70 MB instead of ~704 MB).
-plan_android_ndk_partial :: (package: Android_Package) -> (bool, Android_NDK_Partial_Plan) {
-    plan: Android_NDK_Partial_Plan;
-
-    init_http_client();
-    file_size := ifx package.size > 0 package.size else fetch_remote_size(package.url);
-    if file_size < ZIP_EOCD_MIN_SIZE return false, plan;
-    plan.file_size = file_size;
-
-    curl := curl_easy_init();
-    if !curl return false, plan;
-    defer curl_easy_cleanup(curl);
-
-    fetch_range :: (start: s64, end: s64) -> bool, string #expand {
-        ok, data := download_memory(`package.url, existing_curl = `curl, range = tprint("%-%", start, end));
-        return ok, data;
+android_build_tools_should_extract :: (relative_path: string) -> (bool, string) {
+    if begins_with(relative_path, "lib64/libc++") || begins_with(relative_path, "lib/libc++") return true, relative_path;
+    if ends_with_nocase(relative_path, ".dll") && !contains(relative_path, "renderscript") && !contains(relative_path, "lld-bin") return true, relative_path;
+    for string.[
+        "aapt", "aapt.exe",
+        "aapt2", "aapt2.exe",
+        "zipalign", "zipalign.exe",
+        "apksigner", "apksigner.bat", "lib/apksigner.jar",
+        "d8", "d8.bat", "lib/d8.jar",
+        "source.properties", "runtime.properties", "package.xml", "NOTICE.txt",
+    ] {
+        if relative_path == it return true, relative_path;
     }
-
-    // 1. Fetch ZIP tail to locate End of Central Directory.
-    tail_length := min(file_size, ZIP_MAX_TAIL_SIZE);
-    tail_ok, tail := fetch_range(file_size - tail_length, file_size - 1);
-    if !tail_ok return false, plan;
-    defer free(tail);
-
-    eocd_position: s64 = -1;
-    for < i: 0..tail.count-ZIP_EOCD_MIN_SIZE {
-        if read_little_endian(u32, tail, i) == ZIP_EOCD_SIGNATURE {
-            eocd_position = i;
-            break;
-        }
-    }
-    if eocd_position < 0 return false, plan;
-
-    central_directory_size   := cast(s64) read_little_endian(u32, tail, eocd_position + ZIP_EOCD_OFFSET_CENTRAL_DIRECTORY_SIZE);
-    central_directory_offset := cast(s64) read_little_endian(u32, tail, eocd_position + ZIP_EOCD_OFFSET_CENTRAL_DIRECTORY_OFFSET);
-
-    // Handle ZIP64 EOCD if either 32-bit field is saturated.
-    if central_directory_size == ZIP64_SENTINEL_U32 || central_directory_offset == ZIP64_SENTINEL_U32 {
-        locator_position := eocd_position - ZIP64_LOCATOR_SIZE;
-        if locator_position < 0 || read_little_endian(u32, tail, locator_position) != ZIP64_LOCATOR_SIGNATURE return false, plan;
-
-        zip64_eocd_offset := cast(s64) read_little_endian(u64, tail, locator_position + ZIP64_LOCATOR_OFFSET_EOCD);
-        zip64_ok, zip64_eocd := fetch_range(zip64_eocd_offset, zip64_eocd_offset + ZIP64_EOCD_MIN_SIZE - 1);
-        defer free(zip64_eocd);
-        if !zip64_ok || zip64_eocd.count < ZIP64_EOCD_MIN_SIZE || read_little_endian(u32, zip64_eocd, 0) != ZIP64_EOCD_SIGNATURE return false, plan;
-
-        central_directory_size   = cast(s64) read_little_endian(u64, zip64_eocd, ZIP64_EOCD_OFFSET_CENTRAL_DIRECTORY_SIZE);
-        central_directory_offset = cast(s64) read_little_endian(u64, zip64_eocd, ZIP64_EOCD_OFFSET_CENTRAL_DIRECTORY_OFFSET);
-    }
-    if central_directory_offset < 0 || central_directory_size <= 0 || central_directory_offset + central_directory_size > file_size return false, plan;
-
-    // 2. Fetch and filter Central Directory entries (paths borrow directly from plan.central_directory).
-    print("Inspecting NDK archive index (%)...\n", format_megabytes(central_directory_size));
-    directory_ok, central_directory := fetch_range(central_directory_offset, central_directory_offset + central_directory_size - 1);
-    if !directory_ok return false, plan;
-    plan.central_directory = central_directory;
-
-    position: s64 = 0;
-    while position + ZIP_CENTRAL_DIRECTORY_HEADER_SIZE <= central_directory.count {
-        if read_little_endian(u32, central_directory, position) != ZIP_CENTRAL_DIRECTORY_HEADER_SIGNATURE break;
-        compression_method  := read_little_endian(u16, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_METHOD);
-        compressed_size     := cast(s64) read_little_endian(u32, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_COMPRESSED_SIZE);
-        uncompressed_size   := cast(s64) read_little_endian(u32, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_UNCOMPRESSED_SIZE);
-        name_length         := cast(s64) read_little_endian(u16, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_NAME_LENGTH);
-        extra_length        := cast(s64) read_little_endian(u16, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_EXTRA_LENGTH);
-        comment_length      := cast(s64) read_little_endian(u16, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_COMMENT_LENGTH);
-        external_attributes := read_little_endian(u32, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_EXTERNAL_ATTRIBUTES);
-        local_header_offset := cast(s64) read_little_endian(u32, central_directory, position + ZIP_CENTRAL_DIRECTORY_OFFSET_LOCAL_OFFSET);
-
-        entry_total_size := ZIP_CENTRAL_DIRECTORY_HEADER_SIZE + name_length + extra_length + comment_length;
-        if position + entry_total_size > central_directory.count break;
-        raw_name := slice(central_directory, position + ZIP_CENTRAL_DIRECTORY_HEADER_SIZE, name_length);
-        extra    := slice(central_directory, position + ZIP_CENTRAL_DIRECTORY_HEADER_SIZE + name_length, extra_length);
-        position += entry_total_size;
-
-        // Parse ZIP64 extra field when any 32-bit field is saturated.
-        if uncompressed_size == ZIP64_SENTINEL_U32 || compressed_size == ZIP64_SENTINEL_U32 || local_header_offset == ZIP64_SENTINEL_U32 {
-            extra_position: s64 = 0;
-            while extra_position + ZIP_EXTRA_FIELD_HEADER_SIZE <= extra.count {
-                tag                := read_little_endian(u16, extra, extra_position);
-                extra_field_length := cast(s64) read_little_endian(u16, extra, extra_position + size_of(u16));
-                extra_position += ZIP_EXTRA_FIELD_HEADER_SIZE;
-                if extra_position + extra_field_length > extra.count break;
-                if tag == ZIP64_EXTRA_TAG {
-                    zip64_position := extra_position;
-                    zip64_end      := extra_position + extra_field_length;
-                    if uncompressed_size == ZIP64_SENTINEL_U32 && zip64_position + size_of(u64) <= zip64_end {
-                        uncompressed_size = cast(s64) read_little_endian(u64, extra, zip64_position);
-                        zip64_position += size_of(u64);
-                    }
-                    if compressed_size == ZIP64_SENTINEL_U32 && zip64_position + size_of(u64) <= zip64_end {
-                        compressed_size = cast(s64) read_little_endian(u64, extra, zip64_position);
-                        zip64_position += size_of(u64);
-                    }
-                    if local_header_offset == ZIP64_SENTINEL_U32 && zip64_position + size_of(u64) <= zip64_end {
-                        local_header_offset = cast(s64) read_little_endian(u64, extra, zip64_position);
-                        zip64_position += size_of(u64);
-                    }
-                    break;
-                }
-                extra_position += extra_field_length;
-            }
-        }
-
-        // Unwrap single top-level directory (e.g. "android-ndk-r30/").
-        has_slash, _, relative_path := split_from_left(raw_name, #char "/");
-        if !has_slash || !relative_path || ends_with(relative_path, "/") || contains(relative_path, "..") continue;
-        if compression_method != ZIP_METHOD_STORED && compression_method != ZIP_METHOD_DEFLATE continue;
-        if !android_ndk_should_extract(relative_path) continue;
-
-        end_offset := min(file_size - 1, local_header_offset + ZIP_LOCAL_HEADER_SIZE + name_length + extra_length + compressed_size + ZIP_LOCAL_EXTRA_SLACK);
-        unix_mode  := (external_attributes >> ZIP_UNIX_MODE_SHIFT) & ZIP_UNIX_MODE_MASK;
-        array_add(*plan.selected, .{relative_path, compression_method, compressed_size, uncompressed_size, local_header_offset, end_offset, unix_mode});
-    }
-    if plan.selected.count == 0 {
-        free_android_ndk_partial_plan(*plan);
-        return false, .{};
-    }
-
-    // 3. Sort by offset and coalesce nearby entries into batched HTTP Range requests.
-    quick_sort(plan.selected, entry => entry.local_header_offset);
-
-    for entry, index: plan.selected {
-        if plan.batches.count > 0 {
-            last := *plan.batches[plan.batches.count - 1];
-            gap := entry.local_header_offset - last.byte_end - 1;
-            merged_end := max(last.byte_end, entry.end_offset);
-            if gap <= NDK_RANGE_MAX_GAP && (merged_end - last.byte_start + 1) <= NDK_RANGE_MAX_BATCH {
-                last.last_entry = index;
-                last.byte_end   = merged_end;
-                continue;
-            }
-        }
-        array_add(*plan.batches, .{index, index, entry.local_header_offset, entry.end_offset});
-    }
-
-    for plan.batches plan.total_download_bytes += (it.byte_end - it.byte_start + 1);
-    return true, plan;
-}
-
-download_and_extract_android_ndk_partial :: (package: Android_Package, plan: *Android_NDK_Partial_Plan, destination_directory: string) -> bool {
-    init_http_client();
-    curl := curl_easy_init();
-    if !curl return false;
-    defer curl_easy_cleanup(curl);
-
-    fetch_range :: (start: s64, end: s64) -> bool, string #expand {
-        ok, data := download_memory(`package.url, existing_curl = `curl, range = tprint("%-%", start, end));
-        return ok, data;
-    }
-
-    print("Downloading % NDK files (% in % range requests, skipping %)...\n",
-          plan.selected.count, format_megabytes(plan.total_download_bytes), plan.batches.count,
-          format_megabytes(plan.file_size - plan.total_download_bytes));
-
-    staging_directory := create_staging_directory(destination_directory, "ndk_partial");
-    defer free(staging_directory);
-    defer if file_exists(staging_directory) delete_directory(staging_directory);
-
-    downloaded_bytes: s64 = 0;
-    last_percent: s64 = -1;
-    defer if last_percent >= 0 print("\n");
-    print_progress_bar(0, plan.total_download_bytes, *last_percent);
-
-    fail :: (message: string, args: ..Any) #expand {
-        if `last_percent >= 0 {
-            print("\n");
-            `last_percent = -1;
-        }
-        log_error(message, ..args);
-        return,invoker false;
-    } @PrintLike
-
-    {
-        deferred_symlinks: [..] Deferred_Symlink;
-        defer resolve_deferred_symlinks(deferred_symlinks);
-
-        for batch: plan.batches {
-            chunk_ok, chunk := fetch_range(batch.byte_start, batch.byte_end);
-            if !chunk_ok return false;
-            defer free(chunk);
-
-            downloaded_bytes += (batch.byte_end - batch.byte_start + 1);
-            print_progress_bar(downloaded_bytes, plan.total_download_bytes, *last_percent);
-
-            for i: batch.first_entry..batch.last_entry {
-                auto_release_temp();
-                entry := plan.selected[i];
-                relative_offset := entry.local_header_offset - batch.byte_start;
-                if relative_offset < 0 || relative_offset + ZIP_LOCAL_HEADER_SIZE > chunk.count {
-                    fail("Truncated local ZIP header for '%'.", entry.relative_path);
-                }
-                if read_little_endian(u32, chunk, relative_offset) != ZIP_LOCAL_HEADER_SIGNATURE {
-                    fail("Invalid local ZIP header for '%'.", entry.relative_path);
-                }
-
-                local_name_length  := cast(s64) read_little_endian(u16, chunk, relative_offset + ZIP_LOCAL_OFFSET_NAME_LENGTH);
-                local_extra_length := cast(s64) read_little_endian(u16, chunk, relative_offset + ZIP_LOCAL_OFFSET_EXTRA_LENGTH);
-                data_offset := relative_offset + ZIP_LOCAL_HEADER_SIZE + local_name_length + local_extra_length;
-                if data_offset + entry.compressed_size > chunk.count {
-                    fail("Truncated ZIP payload for '%'.", entry.relative_path);
-                }
-
-                payload: string;
-                allocated_payload := false;
-                if entry.uncompressed_size > 0 {
-                    if entry.compression_method == ZIP_METHOD_STORED {
-                        payload = slice(chunk, data_offset, entry.uncompressed_size);
-                    } else {
-                        output_buffer := alloc(entry.uncompressed_size);
-                        decoded := stbi_zlib_decode_noheader_buffer(
-                            output_buffer,
-                            cast(s32) entry.uncompressed_size,
-                            chunk.data + data_offset,
-                            cast(s32) entry.compressed_size,
-                        );
-                        if decoded != cast(s32) entry.uncompressed_size {
-                            free(output_buffer);
-                            fail("Failed decompressing NDK entry '%'.", entry.relative_path);
-                        }
-                        payload = string.{entry.uncompressed_size, output_buffer};
-                        allocated_payload = true;
-                    }
-                }
-                defer if allocated_payload free(payload);
-
-                destination := tprint("%/%", staging_directory, entry.relative_path);
-                if (entry.unix_mode & AE_IFMT) == AE_IFLNK {
-                    write_symlink(payload, destination, *deferred_symlinks);
-                } else {
-                    ensure_parent_directory(destination);
-                    if !write_entire_file(destination, payload) fail("Failed to write '%'.", destination);
-                    set_posix_permissions(destination, entry.unix_mode);
-                }
-            }
-        }
-    }
-
-    return commit_staging_directory(staging_directory, destination_directory);
+    return false, "";
 }
 
 install_android_sdk :: (output_directory: string, list_only: bool, version: string) -> (bool, string) {
@@ -2615,7 +3163,7 @@ install_android_sdk :: (output_directory: string, list_only: bool, version: stri
     }
 
     print("Fetching Android SDK repository manifest...\n");
-    download_ok, repository_xml := download_memory(ANDROID_REPOSITORY_URL);
+    download_ok, repository_xml := download_memory_cached(ANDROID_REPOSITORY_URL, "android_repository2-3.xml");
     if !download_ok return false, "";
     defer free(repository_xml);
 
@@ -2676,33 +3224,60 @@ install_android_sdk :: (output_directory: string, list_only: bool, version: stri
         }
     }
 
-    // Resolve the NDK partial download plan up front so we display the exact partial
-    // download size in both -list and install modes (and reuse the plan during install).
-    ndk_plan_ok, ndk_plan := plan_android_ndk_partial(ndk);
-    defer free_android_ndk_partial_plan(*ndk_plan);
-
-    ndk_download_bytes := ifx ndk_plan_ok ndk_plan.total_download_bytes else ndk.size;
-    total_download_bytes := ndk_download_bytes + platform_tools.size + platform.size + build_tools.size;
-
-    if ndk_plan_ok {
-        print("Selected Android NDK:            % (% partial of % full)\n",
-              ndk.path, format_megabytes(ndk_plan.total_download_bytes), format_megabytes(ndk.size));
-    } else {
-        print("Selected Android NDK:            % (% full archive; partial download unavailable)\n",
-              ndk.path, format_megabytes(ndk.size));
+    // Resolve partial HTTP-Range plans up front for NDK, Platform, and Build-Tools so
+    // exact partial download sizes are shown in both -list and install modes.
+    Android_Partial_Component :: struct {
+        select_label:   string;
+        short_label:    string;
+        staging_tag:    string;
+        destination:    string;
+        package:        Android_Package;
+        should_extract: (path: string) -> (bool, string);
+        quiet_plan:     bool;
+        plan_ok:        bool;
+        plan:           Remote_Zip_Plan;
     }
-    print("Selected Android Platform-Tools: % (%)\n", platform_tools.path, format_megabytes(platform_tools.size));
-    print("Selected Android Platform:       % (%)\n", platform.path, format_megabytes(platform.size));
-    if build_tools.url print("Selected Android Build-Tools:    % (%)\n", build_tools.path, format_megabytes(build_tools.size));
+
+    ndk_destination := sprint("%/ndk/%", output_directory, advance(ndk.path, "ndk;".count));
+    build_tools_destination := ifx build_tools.url
+        tprint("%/build-tools/%", output_directory, advance(build_tools.path, "build-tools;".count))
+        else "";
+
+    partial_components := Android_Partial_Component.[
+        .{"Selected Android NDK:           ", "NDK",         "ndk_partial",         ndk_destination,                                           ndk,         android_ndk_should_extract,         false, false, .{}},
+        .{"Selected Android Platform:      ", platform.path, "platform_partial",    tprint("%/platforms/android-%", output_directory, target_api), platform,    android_platform_should_extract,    true,  false, .{}},
+        .{"Selected Android Build-Tools:   ", build_tools.path, "build_tools_partial", build_tools_destination,                                build_tools, android_build_tools_should_extract, true,  false, .{}},
+    ];
+    defer for * partial_components free_remote_zip_plan(*it.plan);
+
+    total_download_bytes := platform_tools.size;
+    for * partial_components {
+        if !it.package.url continue;
+        it.plan_ok, it.plan = plan_remote_zip_partial(it.package.url, it.package.size, it.short_label, unwrap_root = true, it.should_extract, quiet = it.quiet_plan);
+        component_bytes := ifx it.plan_ok it.plan.total_download_bytes else it.package.size;
+        total_download_bytes += component_bytes;
+
+        if it.plan_ok {
+            print("% % (% partial of % full)\n", it.select_label, it.package.path, format_megabytes(component_bytes), format_megabytes(it.package.size));
+        } else {
+            print("% % (%)\n", it.select_label, it.package.path, format_megabytes(it.package.size));
+        }
+        if it_index == 0 {
+            print("Selected Android Platform-Tools: % (%)\n", platform_tools.path, format_megabytes(platform_tools.size));
+        }
+    }
     print("Total download size:             %\n", format_megabytes(total_download_bytes));
-    if list_only return true, "";
+    if list_only {
+        free(ndk_destination);
+        return true, "";
+    }
 
     temp_directory := create_temp_directory("android");
     defer free(temp_directory);
     defer delete_directory(temp_directory);
     make_directory_if_it_does_not_exist(output_directory, recursive = true);
 
-    install_component :: (package: Android_Package, destination: string, temp_directory: string, tag: string) -> bool {
+    install_component_full :: (package: Android_Package, destination: string, temp_directory: string, tag: string) -> bool {
         zip_path := tprint("%/%.zip", temp_directory, tag);
         print("Downloading % (%)...\n", package.path, format_megabytes(package.size));
         if !download_file(package.url, zip_path) return false;
@@ -2712,17 +3287,21 @@ install_android_sdk :: (output_directory: string, list_only: bool, version: stri
         return ok;
     }
 
-    ndk_destination := sprint("%/ndk/%", output_directory, advance(ndk.path, "ndk;".count));
-    ndk_installed := ndk_plan_ok && download_and_extract_android_ndk_partial(ndk, *ndk_plan, ndk_destination);
-    if !ndk_installed {
-        print("Partial NDK download unavailable; falling back to full archive...\n");
-        if !install_component(ndk, ndk_destination, temp_directory, "ndk") return false, "";
-    }
-    if !install_component(platform_tools, tprint("%/platform-tools", output_directory), temp_directory, "platform_tools") return false, "";
-    if !install_component(platform, tprint("%/platforms/android-%", output_directory, target_api), temp_directory, "platform") return false, "";
-    if build_tools.url {
-        build_tools_version := advance(build_tools.path, "build-tools;".count);
-        if !install_component(build_tools, tprint("%/build-tools/%", output_directory, build_tools_version), temp_directory, "build_tools") return false, "";
+    for * partial_components {
+        if !it.package.url continue;
+        installed := it.plan_ok && download_and_extract_remote_zip_partial(it.package.url, *it.plan, it.short_label, it.destination, it.staging_tag);
+        if !installed {
+            if !install_component_full(it.package, it.destination, temp_directory, it.staging_tag) {
+                free(ndk_destination);
+                return false, "";
+            }
+        }
+        if it_index == 0 {
+            if !install_component_full(platform_tools, tprint("%/platform-tools", output_directory), temp_directory, "platform_tools") {
+                free(ndk_destination);
+                return false, "";
+            }
+        }
     }
 
     print("Installed Android SDK + NDK to %\n", output_directory);
