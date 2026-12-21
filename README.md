@@ -1,6 +1,6 @@
 # sdk.jai
 
-Standalone cross-compilation SDK installer for [Jai](https://github.com/Jai-Community/Jai-Community-Library).
+Standalone cross-compilation SDK installer for Jai.
 
 Downloads and unpacks target SDKs for **Windows**, **macOS**, **Linux**, and **Android** from any host OS (Windows, macOS, Linux) with zero external CLI tool dependencies. Extraction is handled directly via bundled `libarchive` binaries in `lib/` and HTTP downloads use Jai's `Curl` module.
 
