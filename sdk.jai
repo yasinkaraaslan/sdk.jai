@@ -1188,8 +1188,8 @@ cfbf_read_streams :: (msi_bytes: string) -> bool, Table(string, string) {
         return false, streams;
     }
 
-    sector_size            := cast(s64) 1 << sector_shift;
-    mini_sector_size       := cast(s64) 1 << mini_sector_shift;
+    sector_size            := (cast(s64) 1) << sector_shift;
+    mini_sector_size       := (cast(s64) 1) << mini_sector_shift;
     first_directory_sector := read_little_endian(u32, msi_bytes, CFBF_OFFSET_FIRST_DIRECTORY_SECTOR);
     mini_cutoff            := cast(s64) read_little_endian(u32, msi_bytes, CFBF_OFFSET_MINI_CUTOFF);
     first_minifat_sector   := read_little_endian(u32, msi_bytes, CFBF_OFFSET_FIRST_MINIFAT_SECTOR);
@@ -1339,7 +1339,7 @@ msi_open_database :: (msi_bytes: string) -> bool, MSI_Database {
 msi_read_string :: (database: *MSI_Database, buffer: string, offset: s64, id_size: s32) -> string {
     string_id := cast(s64) read_little_endian(u16, buffer, offset);
     if id_size == MSI_STRING_ID_LONG_SIZE {
-        string_id |= cast(s64) buffer[offset + size_of(u16)] << MSI_STRING_ID_HIGH_BYTE_SHIFT;
+        string_id |= (cast(s64) buffer[offset + size_of(u16)]) << MSI_STRING_ID_HIGH_BYTE_SHIFT;
     }
     return ifx string_id > 0 && string_id < database.strings.count database.strings[string_id] else "";
 }
@@ -1506,7 +1506,7 @@ extract_cab_memory :: (data: string, label: string, output_directory: string) ->
 
     if parsed_ok {
         // Sort unique CFFILE entries by (folder, folder_offset) so libarchive sees monotonic order.
-        quick_sort(kept, entry => (cast(u64) entry.folder << 32) | cast(u64) entry.folder_offset);
+        quick_sort(kept, entry => ((cast(u64) entry.folder) << 32) | cast(u64) entry.folder_offset);
 
         original_table := copy_temporary_string(slice(data, coff_files, position - coff_files));
         write_little_endian(data, CAB_OFFSET_FILE_COUNT, cast(u16) kept.count);
@@ -1845,8 +1845,8 @@ extract_windows_msi_plan :: (
     auto_release_temp();
 
     cabinet_directory := create_temp_directory(tprint("cab_%", plan.spec.tag));
-    defer delete_directory(cabinet_directory);
     defer free(cabinet_directory);
+    defer delete_directory(cabinet_directory);
 
     for cabinet: plan.needed_cabinets {
         cabinet_found, cabinet_payload := find_payload(payloads, cabinet);
@@ -2698,8 +2698,8 @@ install_android_sdk :: (output_directory: string, list_only: bool, version: stri
     if list_only return true, "";
 
     temp_directory := create_temp_directory("android");
-    defer delete_directory(temp_directory);
     defer free(temp_directory);
+    defer delete_directory(temp_directory);
     make_directory_if_it_does_not_exist(output_directory, recursive = true);
 
     install_component :: (package: Android_Package, destination: string, temp_directory: string, tag: string) -> bool {
